@@ -18,7 +18,7 @@
     const all = name ? new Uint8Array(await (await fetch(`/tests/out/vc-raw/${name}/mask.u8`)).arrayBuffer()) : null;
     const info = cfg.info ?? await engine.probe(f);
     const boxMask = (box) => { const m = new Uint8Array(info.width * info.height); for (let y = box.y; y < box.y + box.h; y++) for (let x = box.x; x < box.x + box.w; x++) m[y * info.width + x] = 1; return m; };
-    const kfs = cfg.boxKeyframes ? cfg.boxKeyframes.map((k) => ({ frame: k.frame, mask: boxMask(k.box) })) : (keyframes ?? []).map((fr) => { const m = all.slice(fr * w * h, (fr + 1) * w * h); let a = 0; for (let i = 0; i < m.length; i++) if (m[i]) a++; return a >= 60 ? { frame: fr, mask: m } : { frame: fr, absent: true }; });
+    const kfs = cfg.maskKeyframes ? await Promise.all(cfg.maskKeyframes.map(async (k) => ({ frame: k.frame, mask: new Uint8Array(await (await fetch('/tests/out/' + k.path)).arrayBuffer()) }))) : cfg.boxKeyframes ? cfg.boxKeyframes.map((k) => ({ frame: k.frame, mask: boxMask(k.box) })) : (keyframes ?? []).map((fr) => { const m = all.slice(fr * w * h, (fr + 1) * w * h); let a = 0; for (let i = 0; i < m.length; i++) if (m[i]) a++; return a >= 60 ? { frame: fr, mask: m } : { frame: fr, absent: true }; });
     const ac = new AbortController(); let tAbort = 0, aborted = false, pool = null; const events = [];
     const hook = { outsideDiff: 0, insideChanged: 0, frames: 0, chunks: 0 };
     const o = { signal: ac.signal, onProgress: (p) => { events.push([p.phase, +p.fraction.toFixed(3)]); if (abort && !aborted && p.phase === abort.phase && (abort.minFraction === undefined || p.fraction >= abort.minFraction)) { aborted = true; tAbort = performance.now(); setTimeout(() => ac.abort(), abort.afterMs || 0); } },

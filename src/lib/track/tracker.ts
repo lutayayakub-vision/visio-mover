@@ -21,7 +21,7 @@ import { estimateMotion, dilateMask } from "../inpaint/temporal";
 export type Frame = Uint8Array;
 export type TrackStatus = "keyframe" | "tracked" | "interpolated" | "reentry" | "uncertain" | "lost" | "absent";
 export type TrackReason = "low_match" | "ambiguous" | "fb_mismatch" | "occluded" | "leaving_frame" | "search_edge" | "gap_too_long";
-export type TrackErrorCode = "bad_input" | "cancelled" | "unresolved_tracking" | "failed";
+export type TrackErrorCode = "bad_input" | "cancelled" | "unresolved_tracking" | "region_clipped" | "failed";
 export class TrackError extends Error {
   code: TrackErrorCode; details?: Record<string, unknown>;
   constructor(code: TrackErrorCode, message: string, details?: Record<string, unknown>) { super(message); this.name = "TrackError"; this.code = code; this.details = details; }
@@ -393,6 +393,60 @@ export function trackObject(frames: Frame[], w: number, h: number, keyframes: Ke
   progress(1, "Done");
   return { frames: res, keyframes: kfs.map((k, i) => ({ frame: k.frame, mask: anchors[i] ? anchors[i]!.mask : null })), w, h, needsReview, warnings, candidates: cand, camera: { checked: samples.length, moving: camMoving, samples }, counts,
     stats: { ms: { gray: msGray, track: msTrack, merge: msMerge, camera: msCam, total: now() - T0 }, matches: ctx.matches } };
+}
+
+
+// ───────────────────────── containment (is the WHOLE object inside the working area?) ─────────────────────────
+/** which sides of the working area lie inside the video (true): there the object can be cut off. A side on the video border is exempt: the video itself ends there. */
+export type RegionEdges = { left: boolean; top: boolean; right: boolean; bottom: boolean };
+export type SideAmounts = { left: number; top: number; right: number; bottom: number };
+export type ContainmentViolation = { frame: number; over: SideAmounts };
+export type ContainmentReport = { ok: boolean; violations: ContainmentViolation[]; worst: SideAmounts; checked: number };
+/**
+ * The tracker only sees the part of the object that is inside the working area, and the masks it hands on are clipped by the area's borders.
+ * So containment is judged on the UNCLIPPED object: the anchor keyframe's selection (which lies fully inside) moved by the tracked offset of each frame.
+ * `clearance` is the room that must remain between the object and an interior border (the mask margin plus a safety pixel), because the cleaned mask is that much larger.
+ * Frames that are absent, lost or awaiting review are skipped here (resolveMasks refuses those on its own).
+ */
+export function checkContainment(r: TrackResult, edges: RegionEdges, clearance: number): ContainmentReport {
+  const { w, h } = r, bbox = new Map<number, [number, number, number, number] | null>();
+  const bb = (ai: number) => {
+    if (bbox.has(ai)) return bbox.get(ai)!;
+    const m = r.keyframes[ai].mask; let v: [number, number, number, number] | null = null;
+    if (m) { let x0 = w, y0 = h, x1 = -1, y1 = -1; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (m[y * w + x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } if (x1 >= 0) v = [x0, y0, x1, y1]; }
+    bbox.set(ai, v); return v;
+  };
+  const violations: ContainmentViolation[] = [], worst: SideAmounts = { left: 0, top: 0, right: 0, bottom: 0 }; let checked = 0;
+  r.frames.forEach((f, t) => {
+    if (f.anchor < 0 || f.status === "lost" || f.status === "absent" || f.status === "uncertain") return;
+    const b = bb(f.anchor); if (!b) return;
+    checked++;
+    const dx = f.status === "keyframe" ? 0 : f.dx, dy = f.status === "keyframe" ? 0 : f.dy;
+    const over: SideAmounts = {
+      left: edges.left ? Math.max(0, Math.ceil(clearance - (b[0] + dx))) : 0,
+      top: edges.top ? Math.max(0, Math.ceil(clearance - (b[1] + dy))) : 0,
+      right: edges.right ? Math.max(0, Math.ceil(b[2] + dx - (w - 1 - clearance))) : 0,
+      bottom: edges.bottom ? Math.max(0, Math.ceil(b[3] + dy - (h - 1 - clearance))) : 0,
+    };
+    if (over.left || over.top || over.right || over.bottom) {
+      violations.push({ frame: t, over });
+      for (const k of ["left", "top", "right", "bottom"] as const) if (over[k] > worst[k]) worst[k] = over[k];
+    }
+  });
+  return { ok: violations.length === 0, violations, worst, checked };
+}
+/** final safety net on the masks that will actually be cleaned: none may reach an interior border of the working area */
+export function masksTouchInteriorEdge(masks: Uint8Array[], w: number, h: number, edges: RegionEdges): number[] {
+  const bad: number[] = [];
+  masks.forEach((m, t) => {
+    let hit = false;
+    if (edges.left) for (let y = 0; y < h && !hit; y++) if (m[y * w]) hit = true;
+    if (edges.right) for (let y = 0; y < h && !hit; y++) if (m[y * w + w - 1]) hit = true;
+    if (edges.top) for (let x = 0; x < w && !hit; x++) if (m[x]) hit = true;
+    if (edges.bottom) for (let x = 0; x < w && !hit; x++) if (m[(h - 1) * w + x]) hit = true;
+    if (hit) bad.push(t);
+  });
+  return bad;
 }
 
 /** the mask for one frame (null when the object is absent or lost) */

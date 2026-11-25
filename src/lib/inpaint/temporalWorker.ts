@@ -1,9 +1,9 @@
 /// <reference lib="webworker" />
 // Runs tracking and temporal reconstruction off the main thread. Cancelling = terminating this worker (see pool.ts).
 import { reconstructVideo, dilateMask, TemporalError, type TemporalOptions } from "./temporal";
-import { trackObject, resolveMasks, TrackError } from "../track/tracker";
+import { trackObject, resolveMasks, checkContainment, masksTouchInteriorEdge, TrackError, type RegionEdges } from "../track/tracker";
 
-export type TrackTask = { kind: "track"; w: number; h: number; frames: ArrayBuffer[]; keyframes: Array<{ frame: number; mask: ArrayBuffer | null; absent?: boolean }>; margin: number };
+export type TrackTask = { kind: "track"; w: number; h: number; frames: ArrayBuffer[]; keyframes: Array<{ frame: number; mask: ArrayBuffer | null; absent?: boolean }>; margin: number; edges?: RegionEdges; clearance?: number };
 export type ReconTask = { kind: "reconstruct"; w: number; h: number; frames: ArrayBuffer[]; masks: ArrayBuffer[]; range: [number, number]; opts: Pick<TemporalOptions, "onInsufficient" | "seed"> };
 export type WorkerTask = TrackTask | ReconTask;
 export type WarnOut = { code: string; message: string };
@@ -25,7 +25,13 @@ ctx.onmessage = (e: MessageEvent<WorkerTask>) => {
       const frames = m.frames.map((b) => new Uint8Array(b));
       const kfs = m.keyframes.map((k) => (k.absent ? { frame: k.frame, absent: true } : { frame: k.frame, mask: new Uint8Array(k.mask!) }));
       const r = trackObject(frames, m.w, m.h, kfs, { onProgress: progress });
+      // the WHOLE object (plus the mask margin and a safety pixel) must lie inside the working area on every frame, or the cleanup would leave part of it
+      const edges = m.edges ?? { left: false, top: false, right: false, bottom: false };
+      const cont = checkContainment(r, edges, m.clearance ?? 0);
+      if (!cont.ok) throw new TrackError("region_clipped", `The object does not fit inside the working area on ${cont.violations.length} frame${cont.violations.length > 1 ? "s" : ""}.`, { frames: cont.violations.map((v) => v.frame), worst: cont.worst, perFrame: cont.violations.slice(0, 200) });
       const masks = resolveMasks(r).map((x) => dilateMask(x ?? new Uint8Array(m.w * m.h), m.w, m.h, m.margin));
+      const touching = masksTouchInteriorEdge(masks, m.w, m.h, edges);
+      if (touching.length) throw new TrackError("region_clipped", `The cleaned area reaches the border of the working area on ${touching.length} frames.`, { frames: touching, worst: { left: 2, top: 2, right: 2, bottom: 2 } });
       const bufs = masks.map((x) => x.buffer as ArrayBuffer);
       reply({ type: "done", kind: "track", masks: bufs, warnings: r.warnings.map((w) => ({ code: w.code, message: w.message })), counts: r.counts, cameraMoving: r.camera.moving, ms: r.stats.ms.total }, bufs);
     } else {

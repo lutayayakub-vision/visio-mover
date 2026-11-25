@@ -20,7 +20,7 @@ const MB = 1024 * 1024;
 export const CLEANUP_VIDEO_VERSION = 1;
 
 export type CleanupVideoErrorCode =
-  | "too_long" | "too_many_frames" | "fps_too_high" | "unknown_fps" | "resolution_too_high" | "file_too_large" | "region_invalid" | "region_too_large"
+  | "too_long" | "too_many_frames" | "fps_too_high" | "unknown_fps" | "resolution_too_high" | "file_too_large" | "region_invalid" | "region_too_large" | "region_clipped"
   | "too_many_keyframes" | "bad_input" | "would_be_too_slow" | "too_slow" | "output_too_large" | "tracking_unresolved" | "insufficient_background"
   | "frame_mismatch" | "unsupported" | "corrupt" | "memory" | "cancelled" | "failed";
 export class VideoCleanupError extends Error {
@@ -66,7 +66,7 @@ export type CleanupVideoOptions = {
   debug?: {
     fail?: { phase: "extract" | "track" | "clean" | "encode" | "join"; chunk?: number; kind: "oom" | "error" };
     onChunk?: (c: { chunk: number; start: number; end: number; before: Uint8Array[]; after: Uint8Array[]; masks: Uint8Array[]; w: number; h: number }) => void;
-    delayMsPerChunk?: number; timeModelScale?: number; slowFloorMs?: number; chunkFrames?: number; onPool?: (pool: WorkerPool) => void;
+    delayMsPerChunk?: number; timeModelScale?: number; slowFloorMs?: number; chunkFrames?: number; noContainment?: boolean; clearanceExtra?: number; onPool?: (pool: WorkerPool) => void;
   };
 };
 export type CleanupVideoResult = {
@@ -78,6 +78,31 @@ export type CleanupVideoResult = {
 // ───────────────────────── pre-flight ─────────────────────────
 export const fpsRational = (fps: number): string => (Math.abs(fps - 29.97) < 0.01 ? "30000/1001" : Math.abs(fps - 23.976) < 0.01 ? "24000/1001" : Math.abs(fps - 59.94) < 0.01 ? "60000/1001" : String(Math.round(fps * 1000) / 1000));
 const fpsNumber = (fps: number): number => { const r = fpsRational(fps); const [a, b] = r.split("/"); return b ? +a / +b : +a; };
+
+/** Room that must remain between the object (plus its cleaned margin) and a border of the working area that lies inside the video. Calibrated (tests/video-cleanup-containment.test.mjs): with a 4 px margin the cleanup is clean from 3 px of room; the cleaned area (object + margin) must also stay off the border (margin + 1 = 5 px), which leaves 2 px of safety. */
+export const CLEARANCE_EXTRA = 1;
+export const clearanceFor = (margin: number) => margin + CLEARANCE_EXTRA;
+
+/** the working area enlarged by what each side is short, plus a little slack, kept inside the video; null when no side can grow */
+export function suggestRegion(region: Region, worst: { left: number; top: number; right: number; bottom: number }, W: number, H: number, slack = 4): Region | null {
+  const x0 = Math.max(0, Math.floor((region.x - (worst.left ? worst.left + slack : 0)) / 2) * 2), y0 = Math.max(0, Math.floor((region.y - (worst.top ? worst.top + slack : 0)) / 2) * 2);
+  const x1 = Math.min(W, Math.ceil((region.x + region.w + (worst.right ? worst.right + slack : 0)) / 2) * 2), y1 = Math.min(H, Math.ceil((region.y + region.h + (worst.bottom ? worst.bottom + slack : 0)) / 2) * 2);
+  const r = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  return r.w === region.w && r.h === region.h ? null : r;
+}
+function clippedError(frames: number[], worst: { left: number; top: number; right: number; bottom: number }, region: Region, W: number, H: number, N: number, limits: CleanupVideoLimits, extra?: string): VideoCleanupError {
+  const sides = (["left", "top", "right", "bottom"] as const).filter((k) => worst[k] > 0);
+  const list = sides.map((k) => `${worst[k]} px at the ${k}`).join(", ");
+  const ranges: string[] = []; let a = frames[0], b = a;
+  for (const f of frames.slice(1).concat([Infinity])) { if (f === b + 1) { b = f; continue; } ranges.push(a === b ? `${a}` : `${a}–${b}`); a = f; b = f; }
+  const sug = suggestRegion(region, worst, W, H);
+  const fits = sug ? sug.w * sug.h <= limits.maxRegionPixels && sug.w * sug.h <= Math.floor(limits.rawBudgetBytes / (N * 3)) : false;
+  const how = sug && fits ? `Enlarge the working area to x ${sug.x}, y ${sug.y}, ${sug.w}×${sug.h} px (suggested), or correct the selection.`
+    : sug ? `The working area would have to grow to ${sug.w}×${sug.h} px, which is more than this device can handle for ${N} frames. Trim the clip to the part where the object stays inside, or select a smaller part of the scene.`
+    : "The object leaves the video there: correct the selection or choose a shorter part of the clip.";
+  return new VideoCleanupError("region_clipped", `The whole object must stay inside the working area, but on ${frames.length} frame${frames.length > 1 ? "s" : ""} (${ranges.slice(0, 6).join(", ")}${ranges.length > 6 ? ", …" : ""}) it comes too close to or crosses the edge: it needs ${list} more room. ${how}${extra ? " " + extra : ""} Nothing was cleaned up or saved.`,
+    { frames, worst, suggestedRegion: sug, suggestionFits: fits });
+}
 
 export function normalizeRegion(r: Region, W: number, H: number): Region {
   if (![r.x, r.y, r.w, r.h].every(Number.isFinite) || r.w <= 0 || r.h <= 0) throw new VideoCleanupError("region_invalid", "Choose a working area around the object (it has no size).");
@@ -135,6 +160,7 @@ function mapError(e: unknown, signal?: AbortSignal): VideoCleanupError {
   if (e instanceof VideoCleanupError) return e;
   if (e instanceof PoolError) {
     if (e.code === "cancelled") return new VideoCleanupError("cancelled", "Cancelled. Nothing was changed.");
+    if (e.code === "region_clipped") return new VideoCleanupError("region_clipped", e.message, e.details as Record<string, unknown>);
     if (e.code === "unresolved_tracking") return new VideoCleanupError("tracking_unresolved", e.message, e.details as Record<string, unknown>);
     if (e.code === "insufficient_background") return new VideoCleanupError("insufficient_background", e.message, e.details as Record<string, unknown>);
     if (e.code === "memory") return new VideoCleanupError("memory", e.message);
@@ -224,9 +250,14 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     // ── track (worker)
     check(); fail("track");
     const t2 = performance.now();
-    const trackMsg: TrackTask = { kind: "track", w: region.w, h: region.h, frames: frames.map((f) => f.slice().buffer as ArrayBuffer), margin,
+    const edges = dbg?.noContainment ? { left: false, top: false, right: false, bottom: false } : { left: region.x > 0, top: region.y > 0, right: region.x + region.w < W, bottom: region.y + region.h < info.height };
+    const trackMsg: TrackTask = { kind: "track", w: region.w, h: region.h, frames: frames.map((f) => f.slice().buffer as ArrayBuffer), margin, edges, clearance: margin + (dbg?.clearanceExtra ?? CLEARANCE_EXTRA),
       keyframes: kfs.map((k) => ({ frame: k.frame, mask: k.mask ? (k.mask.slice().buffer as ArrayBuffer) : null, absent: k.absent })) };
-    const tr = await pool.run<Extract<WorkerReply, { type: "done"; kind: "track" }>>(trackMsg, [...trackMsg.frames, ...trackMsg.keyframes.map((k) => k.mask).filter((b): b is ArrayBuffer => !!b)], (f) => progress("track", 0.15 + 0.05 * f, "Following the object"));
+    let tr: Extract<WorkerReply, { type: "done"; kind: "track" }>;
+    try { tr = await pool.run<Extract<WorkerReply, { type: "done"; kind: "track" }>>(trackMsg, [...trackMsg.frames, ...trackMsg.keyframes.map((k) => k.mask).filter((b): b is ArrayBuffer => !!b)], (f) => progress("track", 0.15 + 0.05 * f, "Following the object")); } catch (e) {
+      if (e instanceof PoolError && e.code === "region_clipped") { const d = e.details as { frames: number[]; worst: { left: number; top: number; right: number; bottom: number } }; throw clippedError(d.frames, d.worst, region, W, info.height, N, limits); }
+      throw e;
+    }
     const masks = tr.masks.map((b) => new Uint8Array(b));
     ms.track = performance.now() - t2;
     const warnings: Array<{ code: string; message: string }> = [...tr.warnings];
