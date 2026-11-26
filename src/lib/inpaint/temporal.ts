@@ -37,6 +37,7 @@ export type TemporalOptions = {
   /** seed the spatial fallback from the previous frame's result (default true) */ seedFromPrevious?: boolean;
   /** treat the clip as one shot (testing / explicit user choice) */ detectCuts?: boolean;
   /** reconstruct only these frames (inclusive); the others serve as observations only and are returned untouched (used for chunked processing) */ range?: [number, number];
+  /** never mix in pixels from other frames: fill the selection from its surroundings only (explicit fallback for motion that cannot be aligned) */ spatialOnly?: boolean;
   seed?: number; verify?: boolean;
   onProgress?: (fraction: number, label: string) => void; shouldCancel?: () => boolean;
 };
@@ -250,7 +251,7 @@ export function reconstructVideo(frames: Frame[], masks: Uint8Array[], w: number
     const idx = Int32Array.from(idxList), m = idx.length; maskedTotal += m;
     const smp = new Uint8Array(o.maxObs * m * 3), cnt = new Uint8Array(m);
     const [s, e] = segments[segOf[t]];
-    let open = m;
+    let open = o.spatialOnly ? 0 : m;
     for (let dist = 1; dist <= o.window && open > 0; dist++) {
       for (const t2 of [t - dist, t + dist]) {
         if (t2 < s || t2 > e) continue;

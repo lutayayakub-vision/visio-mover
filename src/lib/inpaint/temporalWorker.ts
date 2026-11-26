@@ -1,16 +1,19 @@
 /// <reference lib="webworker" />
 // Runs tracking and temporal reconstruction off the main thread. Cancelling = terminating this worker (see pool.ts).
 import { reconstructVideo, dilateMask, TemporalError, type TemporalOptions } from "./temporal";
+import { certifyMotion, type Certificate } from "./motionCert";
 import { trackObject, resolveMasks, checkContainment, masksTouchInteriorEdge, TrackError, type RegionEdges } from "../track/tracker";
 
 export type TrackTask = { kind: "track"; w: number; h: number; frames: ArrayBuffer[]; keyframes: Array<{ frame: number; mask: ArrayBuffer | null; absent?: boolean }>; margin: number; edges?: RegionEdges; clearance?: number };
-export type ReconTask = { kind: "reconstruct"; w: number; h: number; frames: ArrayBuffer[]; masks: ArrayBuffer[]; range: [number, number]; opts: Pick<TemporalOptions, "onInsufficient" | "seed"> };
-export type WorkerTask = TrackTask | ReconTask;
+export type ReconTask = { kind: "reconstruct"; w: number; h: number; frames: ArrayBuffer[]; masks: ArrayBuffer[]; range: [number, number]; opts: Pick<TemporalOptions, "onInsufficient" | "seed" | "spatialOnly"> };
+export type CertTask = { kind: "certify"; w: number; h: number; scale: number; fps: number; frames: ArrayBuffer[]; masks: ArrayBuffer[] };
+export type WorkerTask = TrackTask | ReconTask | CertTask;
 export type WarnOut = { code: string; message: string };
 export type WorkerReply =
   | { type: "progress"; fraction: number; label: string }
   | { type: "done"; kind: "track"; masks: ArrayBuffer[]; warnings: WarnOut[]; counts: Record<string, number>; cameraMoving: boolean; ms: number }
   | { type: "done"; kind: "reconstruct"; frames: ArrayBuffer[]; status: "ok" | "degraded"; warnings: WarnOut[]; coverageMin: number; stats: { maskedPixels: number; plateFilled: number; spatialFilled: number; ms: Record<string, number> } }
+  | { type: "done"; kind: "certify"; cert: Omit<Certificate, "path">; ms: number }
   | { type: "error"; code: string; message: string; details?: unknown };
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
@@ -34,6 +37,10 @@ ctx.onmessage = (e: MessageEvent<WorkerTask>) => {
       if (touching.length) throw new TrackError("region_clipped", `The cleaned area reaches the border of the working area on ${touching.length} frames.`, { frames: touching, worst: { left: 2, top: 2, right: 2, bottom: 2 } });
       const bufs = masks.map((x) => x.buffer as ArrayBuffer);
       reply({ type: "done", kind: "track", masks: bufs, warnings: r.warnings.map((w) => ({ code: w.code, message: w.message })), counts: r.counts, cameraMoving: r.camera.moving, ms: r.stats.ms.total }, bufs);
+    } else if (m.kind === "certify") {
+      const frames = m.frames.map((b) => new Uint8Array(b)), masks = m.masks.map((b) => new Uint8Array(b));
+      const { path: _path, ...cert } = certifyMotion(frames, m.w, m.h, masks, { scale: m.scale, fps: m.fps, onProgress: (f) => progress(f, "Checking the camera motion") });
+      reply({ type: "done", kind: "certify", cert, ms: cert.ms });
     } else {
       const frames = m.frames.map((b) => new Uint8Array(b)), masks = m.masks.map((b) => new Uint8Array(b));
       const r = reconstructVideo(frames, masks, m.w, m.h, { ...m.opts, range: m.range, onProgress: progress });

@@ -114,3 +114,17 @@ Neural inpainting, server processing, audio cleanup, clips over the limits, auto
 **Bug found by the M4 tests:** reading the video in pieces with `-ss` half a frame before the target made ffmpeg duplicate a frame at the start of later pieces, putting the cleaned patch one frame late on moving footage (static_logo flicker excess 7.3 vs limit 6.1). Fixed with `-vsync 0` (excess now 1.9).
 
 **Not covered:** HDR / non-4:2:0 / non-8-bit (refused), variable-frame-rate sources beyond the frame-count check, real phones.
+
+## M4 post-verification fixes (Test 3) — as built
+
+### Fix 1 — object containment (commit 5cb67e1)
+The whole object plus the cleaned margin must fit inside the working area on every frame. Unclipped object = anchor-keyframe mask shifted by the tracked offset; required room on each side that lies inside the video = mask margin (4) + 1 px (`CLEARANCE_EXTRA`); sides on the video border are exempt. Violations raise `region_clipped` with the frames, the side(s), the shortfall and a suggested larger area (or trim advice when it would not fit the device). Final-mask safety net `masksTouchInteriorEdge`.
+
+### Fix 2 — motion certification (this commit)
+A low-resolution (≤320 px wide, grey) pass over the whole scene runs in a worker after tracking (`src/lib/inpaint/motionCert.ts`). It chains sub-pixel pair translations, compares them with direct block matches at lags 8/24/45 and with the integer chain that temporal reconstruction really uses, and fails a clip when the background does not move as one rigid, whole-pixel shift (spread > 1 px or drift > 2 px at full resolution). Causes: `zoom`, `rotation`, `zoom_rotation`, `parallax`, `fractional_pan`, `unmeasurable`. Noise-dominated or textureless scenes carry no motion information and are left to the reconstruction's own checks.
+* Default: refuse (`unsupported_camera_motion` / `motion_unverified`), nothing saved, no partial output.
+* `allowSpatialFallback`: reconstruct from the surroundings only (`spatialOnly`), status always `degraded`, warning `unsupported_motion_fallback`, `editParams.cleanup.motion.fallback = true`.
+* Sub-range suggestion (`details.suggestedRange`, absolute frames, end exclusive): the longest part whose own certificate passes (re-certified on its own). Never applied automatically; the caller must run again with that `range` after the user approves.
+* Quality budget (excess over the clip's own codec floor): mean ≤ 2.0 levels, worst frame ≤ 5.0. Labelled sweep (`tests/motion-sweep.ts`, 68 clips): 0 false accepts, 0/46 false refusals on translations. Time model gained `certMsPerFrame`/`certExtractMsPerFrame`.
+
+Changed assertions in earlier suites: none (all M1–M4 suites pass unmodified).

@@ -14,14 +14,14 @@
  */
 import { VideoEngine, VideoError, explainFailure, videoProfile, type VideoInfo, type VideoProfile } from "./videoEngine";
 import { WorkerPool, PoolError } from "./inpaint/pool";
-import type { ReconTask, TrackTask, WorkerReply } from "./inpaint/temporalWorker";
+import type { CertTask, ReconTask, TrackTask, WorkerReply } from "./inpaint/temporalWorker";
 
 const MB = 1024 * 1024;
 export const CLEANUP_VIDEO_VERSION = 1;
 
 export type CleanupVideoErrorCode =
   | "too_long" | "too_many_frames" | "fps_too_high" | "unknown_fps" | "resolution_too_high" | "file_too_large" | "region_invalid" | "region_too_large" | "region_clipped"
-  | "too_many_keyframes" | "bad_input" | "would_be_too_slow" | "too_slow" | "output_too_large" | "tracking_unresolved" | "insufficient_background"
+  | "too_many_keyframes" | "bad_input" | "would_be_too_slow" | "too_slow" | "output_too_large" | "tracking_unresolved" | "insufficient_background" | "unsupported_camera_motion" | "motion_unverified"
   | "frame_mismatch" | "unsupported" | "corrupt" | "memory" | "cancelled" | "failed";
 export class VideoCleanupError extends Error {
   code: CleanupVideoErrorCode; details?: Record<string, unknown>;
@@ -41,11 +41,12 @@ export function cleanupVideoLimits(profile: VideoProfile = videoProfile(), hardw
 }
 
 /** Rough time model, measured on real runs (see docs / tests/out/vc-m4-bench.json) and kept conservative on purpose. */
-export const TIME_MODEL = { reconMsPerMpFrame: 1500, reconFixedMsPerFrame: 20, ffmpegMsPerMpFrame: 150, ffmpegFixedMsPerFrame: 25, startupMs: 2500 };
+export const TIME_MODEL = { reconMsPerMpFrame: 1500, reconFixedMsPerFrame: 20, ffmpegMsPerMpFrame: 150, ffmpegFixedMsPerFrame: 25, startupMs: 2500, certMsPerFrame: 40, certExtractMsPerFrame: 12 };
 export function estimateCleanupMs(frames: number, regionPixels: number, framePixels: number, workers: number): number {
   const recon = frames * (TIME_MODEL.reconMsPerMpFrame * regionPixels / 1e6 + TIME_MODEL.reconFixedMsPerFrame) / Math.max(1, Math.min(workers, 4));
   const ff = frames * (TIME_MODEL.ffmpegMsPerMpFrame * (framePixels + regionPixels) / 1e6 + TIME_MODEL.ffmpegFixedMsPerFrame);
-  return TIME_MODEL.startupMs + recon + ff;
+  const cert = frames * (TIME_MODEL.certMsPerFrame + TIME_MODEL.certExtractMsPerFrame * framePixels / 1e6);
+  return TIME_MODEL.startupMs + recon + ff + cert;
 }
 
 export type Region = { x: number; y: number; w: number; h: number };
@@ -58,15 +59,15 @@ export type CleanupVideoRequest = {
   range?: { startFrame: number; endFrame: number };   // endFrame exclusive; default: the whole clip
   crf?: number;                 // default 23
   maskMargin?: number;          // extra pixels around the tracked mask (default 4)
-  allowSpatialFallback?: boolean; // default false: refuse when other frames do not show the background
+  allowSpatialFallback?: boolean; // default false: refuse when other frames do not show the background, or the camera motion cannot be aligned to the required precision (then the result is always marked degraded)
 };
 export type CleanupVideoProgress = { phase: "prepare" | "extract" | "track" | "clean" | "join"; fraction: number; label: string; etaSeconds: number | null };
 export type CleanupVideoOptions = {
   signal?: AbortSignal; onProgress?: (p: CleanupVideoProgress) => void; profile?: VideoProfile; limits?: Partial<CleanupVideoLimits>; workerFactory?: () => Worker;
   debug?: {
-    fail?: { phase: "extract" | "track" | "clean" | "encode" | "join"; chunk?: number; kind: "oom" | "error" };
+    fail?: { phase: "extract" | "track" | "certify" | "clean" | "encode" | "join"; chunk?: number; kind: "oom" | "error" };
     onChunk?: (c: { chunk: number; start: number; end: number; before: Uint8Array[]; after: Uint8Array[]; masks: Uint8Array[]; w: number; h: number }) => void;
-    delayMsPerChunk?: number; timeModelScale?: number; slowFloorMs?: number; chunkFrames?: number; noContainment?: boolean; clearanceExtra?: number; onPool?: (pool: WorkerPool) => void;
+    delayMsPerChunk?: number; timeModelScale?: number; slowFloorMs?: number; chunkFrames?: number; noContainment?: boolean; clearanceExtra?: number; skipMotionCert?: boolean; onPool?: (pool: WorkerPool) => void;
   };
 };
 export type CleanupVideoResult = {
@@ -185,6 +186,21 @@ function readColor(log: string): Color {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const keyOf = (mask: Uint8Array, W: number, r: Region): Uint8Array => { const o = new Uint8Array(r.w * r.h); for (let y = 0; y < r.h; y++) for (let x = 0; x < r.w; x++) o[y * r.w + x] = mask[(y + r.y) * W + x + r.x] ? 1 : 0; return o; };
 
+
+const CAUSE_TEXT: Record<string, string> = {
+  zoom: "The camera zooms", rotation: "The camera rotates", zoom_rotation: "The camera zooms and rotates", parallax: "Parts of the scene move by different amounts (parallax or a changing perspective)",
+  fractional_pan: "The camera pans by a fraction of a pixel per frame",
+};
+type CertOut = Extract<WorkerReply, { type: "done"; kind: "certify" }>["cert"];
+/** absolute (processed-range) frames of the longest part of the clip whose motion is verified; the caller must ask the user before cleaning it */
+function motionError(c: CertOut, startFrame: number, N: number): VideoCleanupError {
+  const sug = c.safeRange && c.safeRange.end - c.safeRange.start + 1 < N ? { startFrame: startFrame + c.safeRange.start, endFrame: startFrame + c.safeRange.end + 1 } : null;
+  const hint = sug ? ` The longest part that can be cleaned reliably is frames ${sug.startFrame}–${sug.endFrame - 1} (${sug.endFrame - sug.startFrame} frames). Choose that range yourself to clean it; nothing was shortened automatically.` : " No part of this clip is steady enough. You can allow a lower-quality fill from the surroundings instead.";
+  if (c.cause === "unmeasurable") return new VideoCleanupError("motion_unverified", `The camera motion in this clip could not be measured reliably, so the quality of the cleanup cannot be guaranteed.${hint} Nothing was cleaned up or saved.`, { cause: c.cause, suggestedRange: sug });
+  return new VideoCleanupError("unsupported_camera_motion", `${CAUSE_TEXT[c.cause] ?? "The camera motion is not a simple pan"}${c.cause === "fractional_pan" ? ` (about ${c.panSpeed.toFixed(2)} px per frame)` : ` (the background moves ${c.spread.toFixed(1)} px unevenly, ${c.drift.toFixed(1)} px off a plain pan)`}. Taking the background from other frames would leave visible errors, so the clip was not cleaned.${hint} Nothing was cleaned up or saved.`,
+    { cause: c.cause, spread: c.spread, drift: c.drift, panSpeed: c.panSpeed, suggestedRange: sug });
+}
+
 // ───────────────────────── the pipeline ─────────────────────────
 export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoInfo, req: CleanupVideoRequest, opts: CleanupVideoOptions = {}): Promise<CleanupVideoResult> {
   const T0 = performance.now(), ms: Record<string, number> = {};
@@ -262,6 +278,38 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     ms.track = performance.now() - t2;
     const warnings: Array<{ code: string; message: string }> = [...tr.warnings];
 
+    // ── motion certificate: can the other frames really supply the background? (low-resolution look at the whole scene)
+    let spatialOnly = false, motionInfo: Record<string, unknown> = { checked: false };
+    if (!dbg?.skipMotionCert) {
+      check(); fail("certify");
+      const t2c = performance.now(), Hh = info.height, LW = Math.min(W, 320), LH = Math.max(2, Math.round((Hh * LW / W) / 2) * 2), S = W / LW;
+      const lowFrames: ArrayBuffer[] = [], lowBytes = LW * LH;
+      const perLow = Math.max(1, Math.min(Math.round(4 * fps), Math.floor((120 * MB) / (W * Hh * 3))));
+      for (let a = 0; a < N; a += perLow) {
+        check();
+        const n = Math.min(perLow, N - a), ss = Math.max(0, (startFrame + a - 0.5) / fps);
+        const r = await engine.exec(["-hide_banner", "-ss", ss.toFixed(6), "-i", inName, "-frames:v", String(n), "-an", "-vsync", "0",
+          "-vf", `scale=${LW}:${LH}:flags=area:in_color_matrix=${color.matrix}:in_range=${color.range},format=gray`, "-f", "rawvideo", "low.gray"]);
+        temp.add("low.gray");
+        if (r.code !== 0) throw explainFailure(r.log);
+        const raw = await engine.readBytes("low.gray"); await engine.removeFile("low.gray");
+        if (Math.floor(raw.byteLength / lowBytes) !== n) throw new VideoCleanupError("frame_mismatch", "The video returned an unexpected number of frames while its motion was being checked. It may have a variable frame rate or be damaged.");
+        for (let i = 0; i < n; i++) lowFrames.push(raw.slice(i * lowBytes, (i + 1) * lowBytes).buffer as ArrayBuffer);
+        progress("track", 0.2 + 0.03 * (a + n) / N, "Checking the camera motion");
+      }
+      const lowMasks = masks.map((m) => { const o = new Uint8Array(lowBytes); for (let y = 0; y < region.h; y++) for (let x = 0; x < region.w; x++) if (m[y * region.w + x]) { const lx = Math.min(LW - 1, Math.floor((x + region.x) / S)), ly = Math.min(LH - 1, Math.floor((y + region.y) / S)); o[ly * LW + lx] = 1; } return o.buffer as ArrayBuffer; });
+      const certMsg: CertTask = { kind: "certify", w: LW, h: LH, scale: S, fps, frames: lowFrames, masks: lowMasks };
+      const cr = await pool.run<Extract<WorkerReply, { type: "done"; kind: "certify" }>>(certMsg, [...lowFrames, ...lowMasks], (f) => progress("track", 0.23 + 0.02 * f, "Checking the camera motion"));
+      const c = cr.cert;
+      ms.certify = performance.now() - t2c;
+      motionInfo = { checked: true, ok: c.ok, cause: c.cause, spread: +c.spread.toFixed(2), drift: +c.drift.toFixed(2), analysisWidth: LW, ms: Math.round(ms.certify) };
+      if (!c.ok) {
+        if (!req.allowSpatialFallback) throw motionError(c, startFrame, N);
+        spatialOnly = true;
+        warnings.push({ code: "unsupported_motion_fallback", message: `${c.cause === "unmeasurable" ? "The camera motion could not be verified" : (CAUSE_TEXT[c.cause] ?? "The camera motion is not a simple pan")}, so the background was filled in from the surrounding picture of each frame instead of from other frames. This is a lower-quality result and may flicker or show smearing.` });
+      }
+    }
+
     // ── clean + encode chunk by chunk
     const t3 = performance.now();
     const cp = planChunks(N, rp, limits, fps);
@@ -270,12 +318,12 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     const dispatch = (k: number, ctxFrames: number) => {
       const [cs, ce] = cp.chunks[k], lo = Math.max(0, cs - ctxFrames), hi = Math.min(N - 1, ce + ctxFrames);
       const fr = frames.slice(lo, hi + 1).map((f) => f.slice().buffer as ArrayBuffer), mk = masks.slice(lo, hi + 1).map((m) => m.slice().buffer as ArrayBuffer);
-      const msg: ReconTask = { kind: "reconstruct", w: region.w, h: region.h, frames: fr, masks: mk, range: [cs - lo, ce - lo], opts: { onInsufficient: req.allowSpatialFallback ? "spatial" : "error" } };
+      const msg: ReconTask = { kind: "reconstruct", w: region.w, h: region.h, frames: fr, masks: mk, range: [cs - lo, ce - lo], opts: { onInsufficient: req.allowSpatialFallback ? "spatial" : "error", spatialOnly } };
       return pool.run<Extract<WorkerReply, { type: "done"; kind: "reconstruct" }>>(msg, [...fr, ...mk]);
     };
     const pending = new Map<number, Promise<Extract<WorkerReply, { type: "done"; kind: "reconstruct" }>>>();
     const chunkFiles: string[] = [];
-    let status: "ok" | "degraded" = "ok";
+    let status: "ok" | "degraded" = spatialOnly ? "degraded" : "ok";
     const seen = new Set<string>(warnings.map((w) => w.code + w.message));
     for (let k = 0; k < cp.chunks.length; k++) {
       check();
@@ -348,7 +396,7 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     const editParams = {
       kind: "cleanup",
       cleanup: { media: "video", engine: "patchmatch-inpaint", method: "temporal-median+patchmatch", version: CLEANUP_VIDEO_VERSION, ai: false, status,
-        tracking: { method: "template-ncc", keyframes: kfs.map((k) => (k.absent ? -k.frame - 1 : k.frame)), counts: tr.counts, camera },
+        tracking: { method: "template-ncc", keyframes: kfs.map((k) => (k.absent ? -k.frame - 1 : k.frame)), counts: tr.counts, camera }, motion: { ...motionInfo, fallback: spatialOnly },
         range: { startFrame, endFrame: startFrame + N }, fps, frames: N, region, chunkFrames: cp.chunkFrames, contextFrames: cp.context, crf, maskMargin: margin,
         warnings: warnings.map((w) => w.code), ms: Math.round(ms.total) },
     };

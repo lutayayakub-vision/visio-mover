@@ -1,0 +1,2 @@
+{ "budget": { "meanExcess": 2.0, "maxExcess": 5.0, "note": "levels above the clip's own codec floor; control translations measured 0.9 mean / 1.5 worst-frame excess, mild zoom/rotation/parallax 5.0-7.5 mean / 9.8+ worst-frame (Test 3)" },
+  "limits": { "spreadMaxPx": 1.0, "driftMaxPx": 2.0 } }

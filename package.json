@@ -17,7 +17,9 @@
     "test:vc-temporal": "tsx tests/temporal.test.ts",
     "test:vc-tracker": "tsx tests/tracker.test.ts",
     "test:vc-pipeline": "node tests/video-cleanup-pipeline.test.mjs",
-    "test:vc-contain": "tsx tests/containment.test.ts && node tests/video-cleanup-containment.test.mjs"
+    "test:vc-contain": "tsx tests/containment.test.ts && node tests/video-cleanup-containment.test.mjs",
+    "test:vc-motion": "tsx tests/motion-cert.test.ts && node tests/video-cleanup-motion.test.mjs",
+    "test:vc-motion-sweep": "tsx tests/motion-sweep.ts measure 0/2 && tsx tests/motion-sweep.ts measure 1/2 && tsx tests/motion-sweep.ts report"
   },
   "keywords": [],
   "author": "",
