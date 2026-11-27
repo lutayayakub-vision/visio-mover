@@ -22,7 +22,7 @@ export const CLEANUP_VIDEO_VERSION = 1;
 export type CleanupVideoErrorCode =
   | "too_long" | "too_many_frames" | "fps_too_high" | "unknown_fps" | "resolution_too_high" | "file_too_large" | "region_invalid" | "region_too_large" | "region_clipped"
   | "too_many_keyframes" | "bad_input" | "would_be_too_slow" | "too_slow" | "output_too_large" | "tracking_unresolved" | "insufficient_background" | "unsupported_camera_motion" | "motion_unverified"
-  | "frame_mismatch" | "unsupported" | "corrupt" | "memory" | "cancelled" | "failed";
+  | "frame_mismatch" | "unsupported" | "corrupt" | "memory" | "cancelled" | "failed" | "engine_busy";
 export class VideoCleanupError extends Error {
   code: CleanupVideoErrorCode; details?: Record<string, unknown>;
   constructor(code: CleanupVideoErrorCode, message: string, details?: Record<string, unknown>) { super(message); this.name = "VideoCleanupError"; this.code = code; this.details = details; }
@@ -202,17 +202,16 @@ function motionError(c: CertOut, startFrame: number, N: number): VideoCleanupErr
 }
 
 // ───────────────────────── the pipeline ─────────────────────────
-export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoInfo, req: CleanupVideoRequest, opts: CleanupVideoOptions = {}): Promise<CleanupVideoResult> {
-  const T0 = performance.now(), ms: Record<string, number> = {};
-  const limits: CleanupVideoLimits = { ...cleanupVideoLimits(opts.profile), ...opts.limits };
-  const dbg = opts.debug, signal = opts.signal;
-  const plan = planCleanup(file, info, req, limits, dbg?.timeModelScale ?? 1); // throws on any limit
+type Preflight = { plan: Plan; region: Region; frames: number; startFrame: number; fps: number; fpsExpr: string; W: number; rp: number; crf: number; margin: number; kfs: Array<{ frame: number; mask: Uint8Array | null; absent: boolean }> };
+/** Everything that can be refused before an engine is needed: limits, region, keyframes. Throws VideoCleanupError; has no side effects. */
+function preflight(file: { size: number }, info: VideoInfo, req: CleanupVideoRequest, limits: CleanupVideoLimits, timeScale: number, signal?: AbortSignal): Preflight {
+  const plan = planCleanup(file, info, req, limits, timeScale); // throws on any limit
   const { region, frames: N, startFrame, fps, fpsExpr } = plan;
   const W = info.width, rp = region.w * region.h, crf = Math.min(36, Math.max(16, Math.round(req.crf ?? 23))), margin = Math.max(0, Math.min(12, Math.round(req.maskMargin ?? 4)));
   if (signal?.aborted) throw new VideoCleanupError("cancelled", "Cancelled. Nothing was changed.");
 
   // keyframes → region-sized masks (the selection must lie inside the working region)
-  const kfs = req.keyframes.map((k) => {
+  const kfs: Preflight["kfs"] = req.keyframes.map((k) => {
     if (!Number.isInteger(k.frame) || k.frame < 0 || k.frame >= N) throw new VideoCleanupError("bad_input", `Keyframe ${k.frame} is outside the processed range (0–${N - 1}).`);
     if (k.absent) return { frame: k.frame, mask: null as Uint8Array | null, absent: true };
     if (!k.mask || k.mask.length !== W * info.height) throw new VideoCleanupError("bad_input", `The selection on frame ${k.frame} doesn't match the video size.`);
@@ -220,10 +219,26 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     if (outside) throw new VideoCleanupError("region_invalid", `${outside} selected pixels on frame ${k.frame} are outside the working area. Enlarge the working area so it includes the whole object.`);
     return { frame: k.frame, mask: keyOf(k.mask, W, region), absent: false };
   });
+  return { plan, region, frames: N, startFrame, fps, fpsExpr, W, rp, crf, margin, kfs };
+}
+
+export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoInfo, req: CleanupVideoRequest, opts: CleanupVideoOptions = {}): Promise<CleanupVideoResult> {
+  const T0 = performance.now(), ms: Record<string, number> = {};
+  const limits: CleanupVideoLimits = { ...cleanupVideoLimits(opts.profile), ...opts.limits };
+  const dbg = opts.debug, signal = opts.signal;
+  // every refusal that needs no engine comes first; it frees an idle engine left by an earlier operation but never touches one that is in use
+  let pre: Preflight;
+  try { pre = preflight(file, info, req, limits, dbg?.timeModelScale ?? 1, signal); } catch (e) { engine.teardownIfIdle(); throw e; }
+  const { plan, region, frames: N, startFrame, fps, fpsExpr, W, rp, crf, margin, kfs } = pre;
 
   const progress = (phase: CleanupVideoProgress["phase"], fraction: number, label: string, eta: number | null = null) => opts.onProgress?.({ phase, fraction: Math.min(1, Math.max(0, fraction)), label, etaSeconds: eta });
-  const pool = new WorkerPool(opts.workerFactory ?? (() => new Worker(new URL("./inpaint/temporalWorker.ts", import.meta.url), { type: "module" })), limits.workers);
-  dbg?.onPool?.(pool);
+  // exclusive ownership of the engine: if another operation has it we refuse at once, touching nothing (no listener, no pool, no files)
+  let release: () => void;
+  try { release = engine.acquire("object removal"); }
+  catch (e) { throw e instanceof VideoError && e.code === "engine_busy" ? new VideoCleanupError("engine_busy", e.message, { operation: engine.operation }) : e; }
+  let pool: WorkerPool;
+  try { pool = new WorkerPool(opts.workerFactory ?? (() => new Worker(new URL("./inpaint/temporalWorker.ts", import.meta.url), { type: "module" })), limits.workers); }
+  catch (e) { release(); throw mapError(e, signal); }
   const temp = new Set<string>();
   const abort = () => { pool.terminateAll(); void engine.terminate(); };
   signal?.addEventListener("abort", abort, { once: true });
@@ -234,6 +249,7 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
   let retried = 0, peakRegion = 0;
 
   try {
+    dbg?.onPool?.(pool); check();     // an abort that arrived before the listener existed is honoured here
     // ── prepare: engine, input, colour handling
     progress("prepare", 0, "Starting the video engine");
     await engine.load();
@@ -406,8 +422,10 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     throw mapError(e, signal);
   } finally {
     signal?.removeEventListener("abort", abort);
-    pool.terminateAll();                       // every worker is gone on success, failure and cancel alike
-    if (!signal?.aborted) { for (const t of temp) await engine.removeFile(t); }
-    await engine.terminate();                  // a fresh ffmpeg instance per job: wasm memory only grows, so a long-lived one would eventually fail later jobs
+    try {
+      pool.terminateAll();                       // every worker is gone on success, failure and cancel alike
+      if (!signal?.aborted) { for (const t of temp) await engine.removeFile(t); }
+      await engine.terminate();                  // a fresh ffmpeg instance per job: wasm memory only grows, so a long-lived one would eventually fail later jobs
+    } finally { release(); }                     // exactly once, whatever happened above
   }
 }

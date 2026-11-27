@@ -9,7 +9,7 @@ import { FFmpeg } from "@ffmpeg/ffmpeg";
 import coreJsUrl from "@ffmpeg/core?url";
 import coreWasmUrl from "@ffmpeg/core/wasm?url";
 
-export type VideoErrorCode = "unsupported" | "corrupt" | "too_large" | "memory" | "engine_load" | "cancelled" | "failed" | "bad_range";
+export type VideoErrorCode = "unsupported" | "corrupt" | "too_large" | "memory" | "engine_load" | "cancelled" | "failed" | "bad_range" | "engine_busy";
 export class VideoError extends Error {
   code: VideoErrorCode;
   constructor(code: VideoErrorCode, message: string) { super(message); this.code = code; this.name = "VideoError"; }
@@ -92,28 +92,58 @@ export class VideoEngine {
   private inputName: string | null = null;
   private inputFile: Blob | null = null;
   private onLogLine: ((l: string) => void) | null = null;
+  // Exclusive ownership: ffmpeg has ONE core and ONE in-memory filesystem (fixed file names, one log), and the only way to stop a running exec is to
+  // terminate the whole instance. So at most one operation may use the engine at a time; a second one is refused at once (never queued, so nothing can deadlock).
+  private owner: object | null = null;
+  private ownerOp: string | null = null;
+  private gen = 0;                    // bumped by terminate(): a load() that finishes later must not install its instance
+  private pending: FFmpeg | null = null;   // instance being loaded (so terminate() can stop it before it is ready)
 
   get ready() { return !!this.ff?.loaded; }
+  /** True while an operation owns the engine. */
+  get busy() { return this.owner !== null; }
+  get operation() { return this.ownerOp; }
+
+  /** Takes exclusive ownership. Throws VideoError("engine_busy") WITHOUT touching the engine when it is taken. The returned release is idempotent; call it in a finally. */
+  acquire(op: string): () => void {
+    if (this.owner) throw new VideoError("engine_busy", `The video engine is busy (${this.ownerOp}). Wait for it to finish or cancel it, then try again.`);
+    const token = {}; this.owner = token; this.ownerOp = op;
+    let released = false;
+    return () => { if (released) return; released = true; if (this.owner === token) { this.owner = null; this.ownerOp = null; } };
+  }
+  /** Shuts the engine down only when nobody owns it and it is not starting up (an early refusal must free an instance left by an earlier operation, never one in use). */
+  teardownIfIdle(): boolean {
+    if (this.owner || this.loading) return false;
+    void this.terminate();
+    return true;
+  }
 
   /** Downloads and starts the engine (about 31 MB, cached by the browser after the first time). */
   async load(onDownload?: Progress): Promise<void> {
     if (this.ready) return;
     if (!this.loading) {
-      this.loading = (async () => {
+      const g = this.gen;
+      const run = (async () => {
         const base = (import.meta.env.VITE_FFMPEG_CORE_BASE_URL as string | undefined)?.replace(/\/$/, "");
         const coreURL = base ? `${base}/ffmpeg-core.js` : coreJsUrl;
         const wasmURL = base ? `${base}/ffmpeg-core.wasm` : coreWasmUrl;
         try {
           await prefetchWithProgress(wasmURL, onDownload); // visible progress; the next fetch is served from the HTTP cache
+          if (g !== this.gen) throw new VideoError("cancelled", "The video engine was shut down while it was starting.");
           const ff = new FFmpeg();
           ff.on("log", ({ message }) => { if (this.log.length > 400) this.log.splice(0, 200); this.log.push(message); this.onLogLine?.(message); });
+          this.pending = ff;
           await ff.load({ coreURL, wasmURL });
-          this.ff = ff;
+          if (g !== this.gen) { ff.terminate(); throw new VideoError("cancelled", "The video engine was shut down while it was starting."); }
+          this.pending = null; this.ff = ff;
         } catch (e) {
-          this.ff = null;
+          if (g !== this.gen) throw new VideoError("cancelled", "The video engine was shut down while it was starting.");   // terminate() already stopped whatever was starting
+          this.pending?.terminate(); this.pending = null; this.ff = null;
           throw new VideoError("engine_load", e instanceof VideoError ? e.message : "The video engine couldn't be loaded. Check your connection and try again.");
         }
-      })().finally(() => { this.loading = null; });
+      })();
+      const tracked: Promise<void> = run.finally(() => { if (this.loading === tracked) this.loading = null; });
+      this.loading = tracked;
     }
     return this.loading;
   }
@@ -129,15 +159,18 @@ export class VideoEngine {
 
   /** Reads duration, size and codecs using ffmpeg itself (works even for formats the browser can't play). */
   async probe(file: File): Promise<VideoInfo> {
-    await this.load();
-    const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "");
-    const name = `input.${ext || "mp4"}`;
-    await this.put(file, name);
-    this.log = [];
-    try { await this.ff!.exec(["-hide_banner", "-i", name]); } catch { /* ffmpeg exits non-zero without an output file; the banner is what we need */ }
-    const info = parseFfmpegInfo(this.log.join("\n"));
-    if (!info) throw explainFailure(this.log.join("\n"));
-    return info;
+    const release = this.acquire("probe");
+    try {
+      await this.load();
+      const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const name = `input.${ext || "mp4"}`;
+      await this.put(file, name);
+      this.log = [];
+      try { await this.ff!.exec(["-hide_banner", "-i", name]); } catch { /* ffmpeg exits non-zero without an output file; the banner is what we need */ }
+      const info = parseFfmpegInfo(this.log.join("\n"));
+      if (!info) throw explainFailure(this.log.join("\n"));
+      return info;
+    } finally { release(); }
   }
 
   // ── low-level access for the video-cleanup pipeline (additive; the editor does not use these) ──
@@ -161,11 +194,14 @@ export class VideoEngine {
   async removeFile(name: string) { try { await this.ff?.deleteFile(name); } catch { /* already gone */ } }
 
   async terminate() {
+    this.gen++;                                  // a load() still in flight will notice and drop its instance
+    this.pending?.terminate(); this.pending = null;
     this.ff?.terminate();
-    this.ff = null; this.inputName = null; this.inputFile = null;
+    this.ff = null; this.inputName = null; this.inputFile = null; this.loading = null;
   }
 
-  async dispose() { await this.terminate(); }
+  /** The editor is going away: shut down and drop any ownership, so a stale release can never leave the engine permanently busy. */
+  async dispose() { await this.terminate(); this.owner = null; this.ownerOp = null; }
 
   async export(file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal } = {}): Promise<VideoExportResult> {
     const t0 = performance.now();
@@ -174,6 +210,12 @@ export class VideoEngine {
     const segs = validateSegments(settings.segments, info.duration);
     const total = segs.reduce((n, s) => n + (s.end - s.start), 0);
     if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled.");
+    const release = this.acquire("export");   // after every check that needs no engine, so a refusal never touches it
+    try { return await this.runExport(file, info, srcHeight, settings, opts, segs, total, t0); }
+    finally { release(); }
+  }
+
+  private async runExport(file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal }, segs: Segment[], total: number, t0: number): Promise<VideoExportResult> {
     await this.load();
     const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
     const inName = `input.${ext}`;
@@ -243,16 +285,19 @@ export class VideoEngine {
 
   /** Single frame via ffmpeg (fallback for videos the browser itself cannot decode). */
   async frameToJpeg(file: File, info: VideoInfo, time: number): Promise<Blob> {
-    await this.load();
-    const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
-    await this.put(file, `input.${ext}`);
-    this.log = [];
-    const t = Math.min(Math.max(0, time), Math.max(0, info.duration - 0.05));
-    const code = await this.ff!.exec(["-hide_banner", "-ss", fmt(t), "-i", `input.${ext}`, "-frames:v", "1", "-q:v", "2", "thumb.jpg"]);
-    if (code !== 0) throw explainFailure(this.log.join("\n"));
-    const data = (await this.ff!.readFile("thumb.jpg")) as Uint8Array;
-    try { await this.ff!.deleteFile("thumb.jpg"); } catch { /* ignore */ }
-    return new Blob([data.slice().buffer], { type: "image/jpeg" });
+    const release = this.acquire("frame capture");
+    try {
+      await this.load();
+      const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
+      await this.put(file, `input.${ext}`);
+      this.log = [];
+      const t = Math.min(Math.max(0, time), Math.max(0, info.duration - 0.05));
+      const code = await this.ff!.exec(["-hide_banner", "-ss", fmt(t), "-i", `input.${ext}`, "-frames:v", "1", "-q:v", "2", "thumb.jpg"]);
+      if (code !== 0) throw explainFailure(this.log.join("\n"));
+      const data = (await this.ff!.readFile("thumb.jpg")) as Uint8Array;
+      try { await this.ff!.deleteFile("thumb.jpg"); } catch { /* ignore */ }
+      return new Blob([data.slice().buffer], { type: "image/jpeg" });
+    } finally { release(); }
   }
 }
 
