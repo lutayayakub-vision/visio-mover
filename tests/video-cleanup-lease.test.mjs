@@ -256,8 +256,8 @@ console.log("\nI. early refusals free the engine (Defect C): idle instance is sh
     await page.evaluate(() => window.eI.dispose());
   }
   // late refusal (after tracking) and success also leave it down (regression of existing behaviour)
-  await mk("eI"); const late = await clean("eI", { region: { x: REGION.x + 150, y: REGION.y, w: REGION.w - 150, h: REGION.h } }); await settle(150);
-  ok("a refusal found after tracking (region_clipped) still shuts everything down", ["region_clipped", "region_invalid"].includes(late.code) && !(await state("eI")).ready && !(await state("eI")).busy && workers() - w0 === 0, `${late.code}`);
+  await mk("eI"); const late = await clean("eI", { region: { x: REGION.x, y: REGION.y, w: 300, h: REGION.h } }); await settle(150);   // keyframe 0 fits, but the object later leaves the area
+  ok("a refusal found after tracking (region_clipped) still shuts everything down", late.code === "region_clipped" && !(await state("eI")).ready && !(await state("eI")).busy && workers() - w0 === 0, `${late.code}`);
   await page.evaluate(() => window.eI.dispose()); }
 
 console.log(`\n${total - bad}/${total} passed${bad ? "  FAILED: " + failures.join("; ") : ""}`);
