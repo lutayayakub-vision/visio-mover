@@ -91,18 +91,22 @@ export function suggestRegion(region: Region, worst: { left: number; top: number
   const r = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   return r.w === region.w && r.h === region.h ? null : r;
 }
-function clippedError(frames: number[], worst: { left: number; top: number; right: number; bottom: number }, region: Region, W: number, H: number, N: number, limits: CleanupVideoLimits, extra?: string): VideoCleanupError {
+const spanText = (ms: number) => (ms < 120_000 ? `${Math.max(1, Math.round(ms / 1000))} seconds` : `${Math.round(ms / 60_000)} minutes`);
+/** The refusal for an object that comes too close to / crosses an inner edge of the working area, with a suggested larger area that is only called "fitting" when the real planner would accept it. */
+export function clippedError(frames: number[], worst: { left: number; top: number; right: number; bottom: number }, region: Region, W: number, H: number, N: number, limits: CleanupVideoLimits, timeScale = 1, extra?: string): VideoCleanupError {
   const sides = (["left", "top", "right", "bottom"] as const).filter((k) => worst[k] > 0);
   const list = sides.map((k) => `${worst[k]} px at the ${k}`).join(", ");
   const ranges: string[] = []; let a = frames[0], b = a;
   for (const f of frames.slice(1).concat([Infinity])) { if (f === b + 1) { b = f; continue; } ranges.push(a === b ? `${a}` : `${a}–${b}`); a = f; b = f; }
   const sug = suggestRegion(region, worst, W, H);
-  const fits = sug ? sug.w * sug.h <= limits.maxRegionPixels && sug.w * sug.h <= Math.floor(limits.rawBudgetBytes / (N * 3)) : false;
+  const blocked = sug ? checkRegionLimits(sug, N, W * H, limits, timeScale) : null;   // the very check planCleanup applies when the suggestion is used
+  const fits = !!sug && !blocked;
   const how = sug && fits ? `Enlarge the working area to x ${sug.x}, y ${sug.y}, ${sug.w}×${sug.h} px (suggested), or correct the selection.`
+    : sug && blocked?.code === "would_be_too_slow" ? `The working area would have to grow to ${sug.w}×${sug.h} px, but cleaning that would take about ${spanText((blocked.details as { estimateMs: number }).estimateMs)} on this device (the limit is ${spanText(limits.maxMinutes * 60_000)}). Trim the clip to the part where the object stays inside, or select a smaller part of the scene.`
     : sug ? `The working area would have to grow to ${sug.w}×${sug.h} px, which is more than this device can handle for ${N} frames. Trim the clip to the part where the object stays inside, or select a smaller part of the scene.`
     : "The object leaves the video there: correct the selection or choose a shorter part of the clip.";
   return new VideoCleanupError("region_clipped", `The whole object must stay inside the working area, but on ${frames.length} frame${frames.length > 1 ? "s" : ""} (${ranges.slice(0, 6).join(", ")}${ranges.length > 6 ? ", …" : ""}) it comes too close to or crosses the edge: it needs ${list} more room. ${how}${extra ? " " + extra : ""} Nothing was cleaned up or saved.`,
-    { frames, worst, suggestedRegion: sug, suggestionFits: fits });
+    { frames, worst, suggestedRegion: sug, suggestionFits: fits, suggestionBlocked: blocked ? { code: blocked.code, ...(blocked.details ?? {}) } : null });
 }
 
 export function normalizeRegion(r: Region, W: number, H: number): Region {
@@ -111,6 +115,19 @@ export function normalizeRegion(r: Region, W: number, H: number): Region {
   const x1 = Math.min(W, Math.ceil((r.x + r.w) / 2) * 2), y1 = Math.min(H, Math.ceil((r.y + r.h) / 2) * 2);
   if (x1 - x0 < 16 || y1 - y0 < 16) throw new VideoCleanupError("region_invalid", "The working area is too small or outside the video. Make it at least 16×16 pixels and inside the picture.");
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/**
+ * The refusals that depend on the working area (pixels, memory, projected time), in ONE place. planCleanup uses it for the area the user chose and the
+ * region suggestion uses it for the area it proposes, so a suggestion is never labelled as fitting when running it would be refused.
+ */
+export function checkRegionLimits(region: Region, frames: number, framePixels: number, limits: CleanupVideoLimits, timeScale = 1): VideoCleanupError | null {
+  const rp = region.w * region.h, rawLimit = Math.floor(limits.rawBudgetBytes / (frames * 3));
+  if (rp > limits.maxRegionPixels) return new VideoCleanupError("region_too_large", `The working area is ${(rp / 1e6).toFixed(2)} megapixels; the limit is ${(limits.maxRegionPixels / 1e6).toFixed(1)}. Make it smaller (just around where the object moves).`, { pixels: rp, max: limits.maxRegionPixels });
+  if (rp > rawLimit) return new VideoCleanupError("region_too_large", `For ${frames} frames the working area can be at most ${(rawLimit / 1e6).toFixed(2)} megapixels on this device (it is ${(rp / 1e6).toFixed(2)}). Make it smaller or trim the clip.`, { pixels: rp, max: rawLimit });
+  const estimateMs = estimateCleanupMs(frames, rp, framePixels, limits.workers) * timeScale;
+  if (estimateMs > limits.maxMinutes * 60_000) return new VideoCleanupError("would_be_too_slow", `This would take about ${Math.round(estimateMs / 60_000)} minutes on this device (the limit is ${limits.maxMinutes}). Use a shorter clip or a smaller working area.`, { estimateMs, maxMs: limits.maxMinutes * 60_000 });
+  return null;
 }
 
 export type Plan = { frames: number; startFrame: number; fps: number; fpsExpr: string; seconds: number; region: Region; limits: CleanupVideoLimits; estimateMs: number };
@@ -130,11 +147,9 @@ export function planCleanup(file: { size: number }, info: VideoInfo, req: Cleanu
   if (req.keyframes.length === 0) throw new VideoCleanupError("bad_input", "Mark the object on at least one frame first.");
   if (req.keyframes.length > limits.maxKeyframes) throw new VideoCleanupError("too_many_keyframes", `${req.keyframes.length} manual keyframes were given; the limit is ${limits.maxKeyframes}. Use fewer, or split the clip.`);
   const region = normalizeRegion(req.region, info.width, info.height);
-  const rp = region.w * region.h, rawLimit = Math.floor(limits.rawBudgetBytes / (frames * 3));
-  if (rp > limits.maxRegionPixels) throw new VideoCleanupError("region_too_large", `The working area is ${(rp / 1e6).toFixed(2)} megapixels; the limit is ${(limits.maxRegionPixels / 1e6).toFixed(1)}. Make it smaller (just around where the object moves).`, { pixels: rp, max: limits.maxRegionPixels });
-  if (rp > rawLimit) throw new VideoCleanupError("region_too_large", `For ${frames} frames the working area can be at most ${(rawLimit / 1e6).toFixed(2)} megapixels on this device (it is ${(rp / 1e6).toFixed(2)}). Make it smaller or trim the clip.`, { pixels: rp, max: rawLimit });
-  const estimateMs = estimateCleanupMs(frames, rp, info.width * info.height, limits.workers) * timeScale;
-  if (estimateMs > limits.maxMinutes * 60_000) throw new VideoCleanupError("would_be_too_slow", `This would take about ${Math.round(estimateMs / 60_000)} minutes on this device (the limit is ${limits.maxMinutes}). Use a shorter clip or a smaller working area.`, { estimateMs, maxMs: limits.maxMinutes * 60_000 });
+  const refused = checkRegionLimits(region, frames, info.width * info.height, limits, timeScale);
+  if (refused) throw refused;
+  const estimateMs = estimateCleanupMs(frames, region.w * region.h, info.width * info.height, limits.workers) * timeScale;
   return { frames, startFrame: start, fps: fpsNumber(info.fps), fpsExpr: fpsRational(info.fps), seconds, region, limits, estimateMs };
 }
 
@@ -287,7 +302,7 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
       keyframes: kfs.map((k) => ({ frame: k.frame, mask: k.mask ? (k.mask.slice().buffer as ArrayBuffer) : null, absent: k.absent })) };
     let tr: Extract<WorkerReply, { type: "done"; kind: "track" }>;
     try { tr = await pool.run<Extract<WorkerReply, { type: "done"; kind: "track" }>>(trackMsg, [...trackMsg.frames, ...trackMsg.keyframes.map((k) => k.mask).filter((b): b is ArrayBuffer => !!b)], (f) => progress("track", 0.15 + 0.05 * f, "Following the object")); } catch (e) {
-      if (e instanceof PoolError && e.code === "region_clipped") { const d = e.details as { frames: number[]; worst: { left: number; top: number; right: number; bottom: number } }; throw clippedError(d.frames, d.worst, region, W, info.height, N, limits); }
+      if (e instanceof PoolError && e.code === "region_clipped") { const d = e.details as { frames: number[]; worst: { left: number; top: number; right: number; bottom: number } }; throw clippedError(d.frames, d.worst, region, W, info.height, N, limits, dbg?.timeModelScale ?? 1); }
       throw e;
     }
     const masks = tr.masks.map((b) => new Uint8Array(b));
