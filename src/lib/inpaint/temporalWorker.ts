@@ -31,7 +31,7 @@ ctx.onmessage = (e: MessageEvent<WorkerTask>) => {
       // the WHOLE object (plus the mask margin and a safety pixel) must lie inside the working area on every frame, or the cleanup would leave part of it
       const edges = m.edges ?? { left: false, top: false, right: false, bottom: false };
       const cont = checkContainment(r, edges, m.clearance ?? 0);
-      if (!cont.ok) throw new TrackError("region_clipped", `The object does not fit inside the working area on ${cont.violations.length} frame${cont.violations.length > 1 ? "s" : ""}.`, { frames: cont.violations.map((v) => v.frame), worst: cont.worst, perFrame: cont.violations.slice(0, 200) });
+      if (!cont.ok) throw new TrackError("region_clipped", `The object does not fit inside the working area on ${cont.violations.length} frame${cont.violations.length > 1 ? "s" : ""}.`, { frames: cont.violations.map((v) => v.frame), worst: cont.worst, needs: cont.needs, exact: cont.exact, marginal: cont.marginal, perFrame: cont.violations.slice(0, 200) });
       const masks = resolveMasks(r).map((x) => dilateMask(x ?? new Uint8Array(m.w * m.h), m.w, m.h, m.margin));
       const touching = masksTouchInteriorEdge(masks, m.w, m.h, edges);
       if (touching.length) throw new TrackError("region_clipped", `The cleaned area reaches the border of the working area on ${touching.length} frames.`, { frames: touching, worst: { left: 2, top: 2, right: 2, bottom: 2 } });

@@ -400,8 +400,22 @@ export function trackObject(frames: Frame[], w: number, h: number, keyframes: Ke
 /** which sides of the working area lie inside the video (true): there the object can be cut off. A side on the video border is exempt: the video itself ends there. */
 export type RegionEdges = { left: boolean; top: boolean; right: boolean; bottom: boolean };
 export type SideAmounts = { left: number; top: number; right: number; bottom: number };
-export type ContainmentViolation = { frame: number; over: SideAmounts };
-export type ContainmentReport = { ok: boolean; violations: ContainmentViolation[]; worst: SideAmounts; checked: number };
+/**
+ * Tracker offsets were measured within 0.096 px of the truth on integer-truth fixtures (tests/containment-report.test.ts). This is used ONLY to word messages
+ * ("about N px", "cannot be confirmed"); it never accepts or refuses anything: the accept rule above is the exact room >= clearance, with no tolerance.
+ */
+export const TRACK_NOISE_PX = 0.1;
+/**
+ * over   = whole pixels the region must grow (rounded UP: conservative; sizes the suggestion). Unchanged.
+ * exact  = the frame is a user keyframe (its mask and position are the user's own, offset 0), as opposed to a tracker estimate.
+ * short  = the unrounded shortfall of the position used.
+ * needs  = what to tell the user: exact for keyframes, otherwise the shortfall with the tracker's measurement noise taken off, rounded up (0 = cannot be confirmed).
+ */
+export type ContainmentViolation = { frame: number; over: SideAmounts; exact: boolean; short: SideAmounts; needs: SideAmounts };
+export type ContainmentReport = { ok: boolean; violations: ContainmentViolation[]; worst: SideAmounts; checked: number;
+  /** every violating frame is a keyframe (true when there is no violation) */ exact: boolean;
+  /** violations exist, all on tracked frames, and none is more than the tracker's noise away from the required room: the position cannot confirm a real shortfall */ marginal: boolean;
+  /** per side, the largest `needs` over the violating frames (for the message) */ needs: SideAmounts };
 /**
  * The tracker only sees the part of the object that is inside the working area, and the masks it hands on are clipped by the area's borders.
  * So containment is judged on the UNCLIPPED object: the anchor keyframe's selection (which lies fully inside) moved by the tracked offset of each frame.
@@ -416,7 +430,7 @@ export function checkContainment(r: TrackResult, edges: RegionEdges, clearance: 
     if (m) { let x0 = w, y0 = h, x1 = -1, y1 = -1; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (m[y * w + x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } if (x1 >= 0) v = [x0, y0, x1, y1]; }
     bbox.set(ai, v); return v;
   };
-  const violations: ContainmentViolation[] = [], worst: SideAmounts = { left: 0, top: 0, right: 0, bottom: 0 }; let checked = 0;
+  const violations: ContainmentViolation[] = [], worst: SideAmounts = { left: 0, top: 0, right: 0, bottom: 0 }, needs: SideAmounts = { left: 0, top: 0, right: 0, bottom: 0 }; let checked = 0;
   r.frames.forEach((f, t) => {
     if (f.anchor < 0 || f.status === "lost" || f.status === "absent" || f.status === "uncertain") return;
     const b = bb(f.anchor); if (!b) return;
@@ -429,11 +443,19 @@ export function checkContainment(r: TrackResult, edges: RegionEdges, clearance: 
       bottom: edges.bottom ? Math.max(0, Math.ceil(b[3] + dy - (h - 1 - clearance))) : 0,
     };
     if (over.left || over.top || over.right || over.bottom) {
-      violations.push({ frame: t, over });
-      for (const k of ["left", "top", "right", "bottom"] as const) if (over[k] > worst[k]) worst[k] = over[k];
+      const exact = f.status === "keyframe";
+      const short: SideAmounts = {
+        left: edges.left ? Math.max(0, clearance - (b[0] + dx)) : 0, top: edges.top ? Math.max(0, clearance - (b[1] + dy)) : 0,
+        right: edges.right ? Math.max(0, b[2] + dx - (w - 1 - clearance)) : 0, bottom: edges.bottom ? Math.max(0, b[3] + dy - (h - 1 - clearance)) : 0,
+      };
+      const n: SideAmounts = { left: 0, top: 0, right: 0, bottom: 0 };
+      for (const k of ["left", "top", "right", "bottom"] as const) n[k] = over[k] === 0 ? 0 : exact ? over[k] : Math.max(0, Math.min(over[k], Math.ceil(short[k] - TRACK_NOISE_PX)));
+      violations.push({ frame: t, over, exact, short, needs: n });
+      for (const k of ["left", "top", "right", "bottom"] as const) { if (over[k] > worst[k]) worst[k] = over[k]; if (n[k] > needs[k]) needs[k] = n[k]; }
     }
   });
-  return { ok: violations.length === 0, violations, worst, checked };
+  const marginal = violations.length > 0 && violations.every((v) => !v.exact) && needs.left + needs.top + needs.right + needs.bottom === 0;
+  return { ok: violations.length === 0, violations, worst, checked, exact: violations.every((v) => v.exact), marginal, needs };
 }
 /** final safety net on the masks that will actually be cleaned: none may reach an interior border of the working area */
 export function masksTouchInteriorEdge(masks: Uint8Array[], w: number, h: number, edges: RegionEdges): number[] {

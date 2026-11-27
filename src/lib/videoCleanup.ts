@@ -92,10 +92,14 @@ export function suggestRegion(region: Region, worst: { left: number; top: number
   return r.w === region.w && r.h === region.h ? null : r;
 }
 const spanText = (ms: number) => (ms < 120_000 ? `${Math.max(1, Math.round(ms / 1000))} seconds` : `${Math.round(ms / 60_000)} minutes`);
+/** how sure the tracker is about the shortfall (see ContainmentReport): absent = treat every number as exact (old behaviour, e.g. the final safety net) */
+export type ClearanceInfo = { needs: { left: number; top: number; right: number; bottom: number }; exact: boolean; marginal: boolean };
 /** The refusal for an object that comes too close to / crosses an inner edge of the working area, with a suggested larger area that is only called "fitting" when the real planner would accept it. */
-export function clippedError(frames: number[], worst: { left: number; top: number; right: number; bottom: number }, region: Region, W: number, H: number, N: number, limits: CleanupVideoLimits, timeScale = 1, extra?: string): VideoCleanupError {
+export function clippedError(frames: number[], worst: { left: number; top: number; right: number; bottom: number }, region: Region, W: number, H: number, N: number, limits: CleanupVideoLimits, timeScale = 1, clear?: ClearanceInfo, extra?: string): VideoCleanupError {
   const sides = (["left", "top", "right", "bottom"] as const).filter((k) => worst[k] > 0);
-  const list = sides.map((k) => `${worst[k]} px at the ${k}`).join(", ");
+  const needs = clear?.needs ?? worst, estimated = clear ? !clear.exact : false;
+  const confirmed = sides.filter((k) => needs[k] > 0), within = sides.filter((k) => needs[k] === 0);
+  const list = confirmed.map((k) => `${estimated ? "about " : ""}${needs[k]} px at the ${k}`).join(", ");
   const ranges: string[] = []; let a = frames[0], b = a;
   for (const f of frames.slice(1).concat([Infinity])) { if (f === b + 1) { b = f; continue; } ranges.push(a === b ? `${a}` : `${a}–${b}`); a = f; b = f; }
   const sug = suggestRegion(region, worst, W, H);
@@ -105,8 +109,13 @@ export function clippedError(frames: number[], worst: { left: number; top: numbe
     : sug && blocked?.code === "would_be_too_slow" ? `The working area would have to grow to ${sug.w}×${sug.h} px, but cleaning that would take about ${spanText((blocked.details as { estimateMs: number }).estimateMs)} on this device (the limit is ${spanText(limits.maxMinutes * 60_000)}). Trim the clip to the part where the object stays inside, or select a smaller part of the scene.`
     : sug ? `The working area would have to grow to ${sug.w}×${sug.h} px, which is more than this device can handle for ${N} frames. Trim the clip to the part where the object stays inside, or select a smaller part of the scene.`
     : "The object leaves the video there: correct the selection or choose a shorter part of the clip.";
-  return new VideoCleanupError("region_clipped", `The whole object must stay inside the working area, but on ${frames.length} frame${frames.length > 1 ? "s" : ""} (${ranges.slice(0, 6).join(", ")}${ranges.length > 6 ? ", …" : ""}) it comes too close to or crosses the edge: it needs ${list} more room. ${how}${extra ? " " + extra : ""} Nothing was cleaned up or saved.`,
-    { frames, worst, suggestedRegion: sug, suggestionFits: fits, suggestionBlocked: blocked ? { code: blocked.code, ...(blocked.details ?? {}) } : null });
+  const where = `${frames.length} frame${frames.length > 1 ? "s" : ""} (${ranges.slice(0, 6).join(", ")}${ranges.length > 6 ? ", …" : ""})`;
+  const body = confirmed.length === 0
+    // the tracker's position is within its own measurement noise of the required room: it cannot be claimed that one more pixel is needed
+    ? `The whole object must stay inside the working area with a safety margin, but on ${where} it is within about a pixel of the required margin at the ${within.join(" and ")}. The object's position there is estimated by the tracker, which is precise to a fraction of a pixel but cannot confirm that the margin is kept. ${how} You can also mark the object yourself on the frame where it is closest to that edge: a marked frame is exact.`
+    : `The whole object must stay inside the working area, but on ${where} it comes too close to or crosses the edge: it needs ${list} more room${within.length ? ` (and is within about a pixel of the required margin at the ${within.join(" and ")})` : ""}${estimated ? `, going by the tracker's estimate of its position` : ""}. ${how}`;
+  return new VideoCleanupError("region_clipped", `${body}${extra ? " " + extra : ""} Nothing was cleaned up or saved.`,
+    { frames, worst, needs, exact: clear?.exact ?? true, marginal: clear?.marginal ?? false, suggestedRegion: sug, suggestionFits: fits, suggestionBlocked: blocked ? { code: blocked.code, ...(blocked.details ?? {}) } : null });
 }
 
 export function normalizeRegion(r: Region, W: number, H: number): Region {
@@ -302,7 +311,7 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
       keyframes: kfs.map((k) => ({ frame: k.frame, mask: k.mask ? (k.mask.slice().buffer as ArrayBuffer) : null, absent: k.absent })) };
     let tr: Extract<WorkerReply, { type: "done"; kind: "track" }>;
     try { tr = await pool.run<Extract<WorkerReply, { type: "done"; kind: "track" }>>(trackMsg, [...trackMsg.frames, ...trackMsg.keyframes.map((k) => k.mask).filter((b): b is ArrayBuffer => !!b)], (f) => progress("track", 0.15 + 0.05 * f, "Following the object")); } catch (e) {
-      if (e instanceof PoolError && e.code === "region_clipped") { const d = e.details as { frames: number[]; worst: { left: number; top: number; right: number; bottom: number } }; throw clippedError(d.frames, d.worst, region, W, info.height, N, limits, dbg?.timeModelScale ?? 1); }
+      if (e instanceof PoolError && e.code === "region_clipped") { const d = e.details as { frames: number[]; worst: { left: number; top: number; right: number; bottom: number } } & Partial<ClearanceInfo>; throw clippedError(d.frames, d.worst, region, W, info.height, N, limits, dbg?.timeModelScale ?? 1, d.needs ? { needs: d.needs, exact: d.exact ?? true, marginal: d.marginal ?? false } : undefined); }
       throw e;
     }
     const masks = tr.masks.map((b) => new Uint8Array(b));
