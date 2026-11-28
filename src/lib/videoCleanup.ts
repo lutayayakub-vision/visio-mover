@@ -276,7 +276,7 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
   try { pool = new WorkerPool(opts.workerFactory ?? (() => new Worker(new URL("./inpaint/temporalWorker.ts", import.meta.url), { type: "module" })), limits.workers); }
   catch (e) { release(); throw mapError(e, signal); }
   const temp = new Set<string>();
-  const abort = () => { pool.terminateAll(); void engine.terminate(); };
+  const abort = () => { pool.terminateAll(); engine.terminate(release).catch(() => { /* already finished: a later owner must not be cancelled by this late abort */ }); };
   signal?.addEventListener("abort", abort, { once: true });
   const check = () => { if (signal?.aborted) throw new VideoCleanupError("cancelled", "Cancelled. Nothing was changed."); };
   const fail = (phase: string, chunk?: number) => {
@@ -288,9 +288,9 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     dbg?.onPool?.(pool); check();     // an abort that arrived before the listener existed is honoured here
     // ── prepare: engine, input, colour handling
     progress("prepare", 0, "Starting the video engine");
-    await engine.load();
-    const inName = await engine.useInput(file); check();
-    const probe = await engine.exec(["-hide_banner", "-i", inName]);
+    await engine.load(undefined, release);
+    const inName = await engine.useInput(release, file); check();
+    const probe = await engine.exec(release, ["-hide_banner", "-i", inName]);
     const color = readColor(probe.log);
     ms.prepare = performance.now() - T0;
 
@@ -302,11 +302,11 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     for (let a = 0; a < N; a += perExtract) {
       check(); fail("extract", a / perExtract);
       const n = Math.min(perExtract, N - a), ss = Math.max(0, (startFrame + a - 0.5) / fps);
-      const r = await engine.exec(["-hide_banner", "-ss", ss.toFixed(6), "-i", inName, "-frames:v", String(n), "-an", "-vsync", "0",
+      const r = await engine.exec(release, ["-hide_banner", "-ss", ss.toFixed(6), "-i", inName, "-frames:v", String(n), "-an", "-vsync", "0",
         "-vf", `crop=${region.w}:${region.h}:${region.x}:${region.y},scale=in_color_matrix=${color.matrix}:in_range=${color.range},format=rgb24`, "-f", "rawvideo", "reg.rgb"]);
       temp.add("reg.rgb");
       if (r.code !== 0) throw explainFailure(r.log);
-      const raw = await engine.readBytes("reg.rgb"); await engine.removeFile("reg.rgb");
+      const raw = await engine.readBytes(release, "reg.rgb"); await engine.removeFile(release, "reg.rgb");
       const got = Math.floor(raw.byteLength / fb);
       if (got !== n) throw new VideoCleanupError("frame_mismatch", `The video returned ${got} of ${n} expected frames at ${(startFrame + a) / fps >= 0 ? ((startFrame + a) / fps).toFixed(2) : 0} s. It may have a variable frame rate or be damaged; re-save it as a standard constant-frame-rate MP4.`);
       for (let i = 0; i < n; i++) frames.push(raw.subarray(i * fb, (i + 1) * fb));
@@ -340,11 +340,11 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
       for (let a = 0; a < N; a += perLow) {
         check();
         const n = Math.min(perLow, N - a), ss = Math.max(0, (startFrame + a - 0.5) / fps);
-        const r = await engine.exec(["-hide_banner", "-ss", ss.toFixed(6), "-i", inName, "-frames:v", String(n), "-an", "-vsync", "0",
+        const r = await engine.exec(release, ["-hide_banner", "-ss", ss.toFixed(6), "-i", inName, "-frames:v", String(n), "-an", "-vsync", "0",
           "-vf", `scale=${LW}:${LH}:flags=area:in_color_matrix=${color.matrix}:in_range=${color.range},format=gray`, "-f", "rawvideo", "low.gray"]);
         temp.add("low.gray");
         if (r.code !== 0) throw explainFailure(r.log);
-        const raw = await engine.readBytes("low.gray"); await engine.removeFile("low.gray");
+        const raw = await engine.readBytes(release, "low.gray"); await engine.removeFile(release, "low.gray");
         if (Math.floor(raw.byteLength / lowBytes) !== n) throw new VideoCleanupError("frame_mismatch", "The video returned an unexpected number of frames while its motion was being checked. It may have a variable frame rate or be damaged.");
         for (let i = 0; i < n; i++) lowFrames.push(raw.slice(i * lowBytes, (i + 1) * lowBytes).buffer as ArrayBuffer);
         progress("track", 0.2 + 0.03 * (a + n) / N, "Checking the camera motion");
@@ -410,13 +410,13 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
       fail("encode", k);
       const patch = new Uint8Array(n * patchBytes);
       for (let i = 0; i < n; i++) { const b = after[i], m = masks[cs + i], o = i * patchBytes; for (let p = 0; p < m.length; p++) { patch[o + p * 4] = b[p * 3]; patch[o + p * 4 + 1] = b[p * 3 + 1]; patch[o + p * 4 + 2] = b[p * 3 + 2]; patch[o + p * 4 + 3] = m[p] ? 255 : 0; } }
-      await engine.writeBytes("patch.rgba", patch); temp.add("patch.rgba");
+      await engine.writeBytes(release, "patch.rgba", patch); temp.add("patch.rgba");
       const name = `chunk${k}.mp4`; temp.add(name);
-      const e = await engine.exec(["-hide_banner", "-ss", Math.max(0, (startFrame + cs - 0.5) / fps).toFixed(6), "-i", inName,
+      const e = await engine.exec(release, ["-hide_banner", "-ss", Math.max(0, (startFrame + cs - 0.5) / fps).toFixed(6), "-i", inName,
         "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${region.w}x${region.h}`, "-framerate", fpsExpr, "-i", "patch.rgba",
         "-filter_complex", `[0:v]setpts=N/(${fps}*TB)[b];[1:v]setpts=N/(${fps}*TB),scale=out_color_matrix=${color.matrix}:out_range=${color.range},format=yuva420p[p];[b][p]overlay=${region.x}:${region.y}:format=yuv420:eof_action=pass[v]`,
         "-map", "[v]", "-frames:v", String(n), "-an", "-vsync", "0", "-c:v", "libx264", "-preset", "veryfast", "-crf", String(crf), "-pix_fmt", "yuv420p", "-r", fpsExpr, name]);
-      await engine.removeFile("patch.rgba");
+      await engine.removeFile(release, "patch.rgba");
       if (e.code !== 0) throw explainFailure(e.log);
       chunkFiles.push(name);
       if (dbg?.delayMsPerChunk) await sleep(dbg.delayMsPerChunk);
@@ -430,14 +430,14 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     // ── join: chunks without re-encoding + the original audio stream, untouched
     check(); fail("join");
     const t4 = performance.now();
-    await engine.writeBytes("list.txt", new TextEncoder().encode(chunkFiles.map((c) => `file '${c}'`).join("\n"))); temp.add("list.txt"); temp.add("out.mp4");
+    await engine.writeBytes(release, "list.txt", new TextEncoder().encode(chunkFiles.map((c) => `file '${c}'`).join("\n"))); temp.add("list.txt"); temp.add("out.mp4");
     const whole = startFrame === 0 && N >= Math.ceil(info.duration * fps - 0.001);
     const withAudio = info.hasAudio;
-    const j = await engine.exec(["-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt",
+    const j = await engine.exec(release, ["-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt",
       ...(withAudio ? [...(whole ? [] : ["-ss", (startFrame / fps).toFixed(6)]), "-i", inName] : []),
       "-map", "0:v:0", ...(withAudio ? ["-map", "1:a:0"] : []), "-c", "copy", ...(whole ? [] : ["-t", (N / fps).toFixed(6)]), "-movflags", "+faststart", "out.mp4"]);
     if (j.code !== 0) throw explainFailure(j.log);
-    const out = await engine.readBytes("out.mp4");
+    const out = await engine.readBytes(release, "out.mp4");
     if (!out || out.byteLength < 1024) throw new VideoCleanupError("failed", "The result was empty. Nothing was saved.");
     if (out.byteLength > limits.bucketBytes) throw new VideoCleanupError("output_too_large", `The result is ${(out.byteLength / MB).toFixed(1)} MB, over the ${limits.bucketBytes / MB} MB storage limit. Use a shorter clip or a higher compression (a larger CRF).`, { bytes: out.byteLength });
     const blob = new Blob([out.slice().buffer], { type: "video/mp4" });
@@ -460,8 +460,8 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     signal?.removeEventListener("abort", abort);
     try {
       pool.terminateAll();                       // every worker is gone on success, failure and cancel alike
-      if (!signal?.aborted) { for (const t of temp) await engine.removeFile(t); }
-      await engine.terminate();                  // a fresh ffmpeg instance per job: wasm memory only grows, so a long-lived one would eventually fail later jobs
+      if (!signal?.aborted) { for (const t of temp) { try { await engine.removeFile(release, t); } catch { /* the engine was force-disposed (editor closed): nothing left to clean */ } } }
+      await engine.terminate(release);           // a fresh ffmpeg instance per job: wasm memory only grows, so a long-lived one would eventually fail later jobs
     } finally { release(); }                     // exactly once, whatever happened above
   }
 }

@@ -235,7 +235,7 @@ console.log("\nH. loading and termination: no late initialisation, no leaked ins
   ok("teardownIfIdle never kills an engine that is still starting; once idle it shuts it down", r2.idle === false && r2.ready1 === true && r2.idle2 === true && r2.ready2 === false, JSON.stringify(r2));
   const r3 = await page.evaluate(async () => { const E = window.eH2; await E.terminate(); await E.load(); const r = E.ready; const info = await E.probe(window.T.f); await E.terminate(); return { r, w: info.width, ready: E.ready }; });
   ok("after a terminated load the engine can be loaded and used again normally", r3.r && r3.w === 640 && !r3.ready, JSON.stringify(r3));
-  const tl = await page.evaluate(async () => { const E = window.T.mk("eH3"), rel = E.acquire("holder"); const p = E.load(); await window.T.sleep(100); const idle = E.teardownIfIdle(); await p; const ready = E.ready; rel(); await E.terminate(); return { idle, ready }; });
+  const tl = await page.evaluate(async () => { const E = window.T.mk("eH3"), rel = E.acquire("holder"); const p = E.load(undefined, rel); await window.T.sleep(100); const idle = E.teardownIfIdle(); await p; const ready = E.ready; rel(); await E.terminate(); return { idle, ready }; });
   ok("teardownIfIdle never touches an engine whose owner is still working", tl.idle === false && tl.ready === true, JSON.stringify(tl));
   await page.evaluate(() => Promise.all([window.eH?.dispose(), window.eH2?.dispose(), window.eH3?.dispose()])); await settle(); ok("no ffmpeg thread left after all load races", workers() - w0 === 0, `${workers() - w0}`); }
 

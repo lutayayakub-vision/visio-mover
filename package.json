@@ -17,6 +17,7 @@
     "test:vc-temporal": "tsx tests/temporal.test.ts",
     "test:vc-tracker": "tsx tests/tracker.test.ts",
     "test:vc-pipeline": "node tests/video-cleanup-pipeline.test.mjs",
+    "test:vc-lifecycle": "node tests/video-engine-lifecycle.test.mjs",
     "test:vc-lease": "node tests/video-cleanup-lease.test.mjs",
     "test:vc-limits": "node tests/video-cleanup-limits.test.mjs",
     "test:vc-safety-net": "tsx tests/safety-net.test.ts",

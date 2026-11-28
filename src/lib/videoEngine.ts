@@ -85,6 +85,9 @@ export function explainFailure(log: string, thrown?: unknown): VideoError {
 
 type Progress = (fraction: number) => void;
 
+/** Proof of ownership: acquire() returns it (calling it releases) and every operation that touches ffmpeg state must present it. A stale or foreign lease never reaches the engine. */
+export type Lease = () => void;
+
 export class VideoEngine {
   private ff: FFmpeg | null = null;
   private loading: Promise<void> | null = null;
@@ -94,10 +97,13 @@ export class VideoEngine {
   private onLogLine: ((l: string) => void) | null = null;
   // Exclusive ownership: ffmpeg has ONE core and ONE in-memory filesystem (fixed file names, one log), and the only way to stop a running exec is to
   // terminate the whole instance. So at most one operation may use the engine at a time; a second one is refused at once (never queued, so nothing can deadlock).
-  private owner: object | null = null;
+  private owner: Lease | null = null;
   private ownerOp: string | null = null;
   private gen = 0;                    // bumped by terminate(): a load() that finishes later must not install its instance
   private pending: FFmpeg | null = null;   // instance being loaded (so terminate() can stop it before it is ready)
+
+  /** Test seam only: lets a test supply a controllable ffmpeg and download step. The app always uses the defaults. */
+  constructor(private readonly deps: { createFF?: () => FFmpeg; prefetch?: (url: string, onProgress?: Progress) => Promise<void> } = {}) {}
 
   get ready() { return !!this.ff?.loaded; }
   /** True while an operation owns the engine. */
@@ -105,21 +111,29 @@ export class VideoEngine {
   get operation() { return this.ownerOp; }
 
   /** Takes exclusive ownership. Throws VideoError("engine_busy") WITHOUT touching the engine when it is taken. The returned release is idempotent; call it in a finally. */
-  acquire(op: string): () => void {
+  acquire(op: string): Lease {
     if (this.owner) throw new VideoError("engine_busy", `The video engine is busy (${this.ownerOp}). Wait for it to finish or cancel it, then try again.`);
-    const token = {}; this.owner = token; this.ownerOp = op;
     let released = false;
-    return () => { if (released) return; released = true; if (this.owner === token) { this.owner = null; this.ownerOp = null; } };
+    const release: Lease = () => { if (released) return; released = true; if (this.owner === release) { this.owner = null; this.ownerOp = null; } };
+    this.owner = release; this.ownerOp = op;
+    return release;
+  }
+  /** Who may touch the engine. A foreign lease (or none) while somebody owns it → engine_busy, engine untouched. Idle-capable calls (load, terminate) are allowed while nobody owns it;
+   *  everything that reads or writes ffmpeg state needs the CURRENT lease, so a stale one is refused too. */
+  private guard(lease: Lease | undefined, idleOk: boolean) {
+    if (this.owner && lease !== this.owner) throw new VideoError("engine_busy", `The video engine is busy (${this.ownerOp}). Wait for it to finish or cancel it, then try again.`);
+    if (!this.owner && !idleOk) throw new VideoError("failed", "The video engine can only be used by an operation that holds it (acquire first).");
   }
   /** Shuts the engine down only when nobody owns it and it is not starting up (an early refusal must free an instance left by an earlier operation, never one in use). */
   teardownIfIdle(): boolean {
     if (this.owner || this.loading) return false;
-    void this.terminate();
+    this.forceTerminate();
     return true;
   }
 
   /** Downloads and starts the engine (about 31 MB, cached by the browser after the first time). */
-  async load(onDownload?: Progress): Promise<void> {
+  async load(onDownload?: Progress, lease?: Lease): Promise<void> {
+    this.guard(lease, true);
     if (this.ready) return;
     if (!this.loading) {
       const g = this.gen;
@@ -128,9 +142,9 @@ export class VideoEngine {
         const coreURL = base ? `${base}/ffmpeg-core.js` : coreJsUrl;
         const wasmURL = base ? `${base}/ffmpeg-core.wasm` : coreWasmUrl;
         try {
-          await prefetchWithProgress(wasmURL, onDownload); // visible progress; the next fetch is served from the HTTP cache
+          await (this.deps.prefetch ?? prefetchWithProgress)(wasmURL, onDownload); // visible progress; the next fetch is served from the HTTP cache
           if (g !== this.gen) throw new VideoError("cancelled", "The video engine was shut down while it was starting.");
-          const ff = new FFmpeg();
+          const ff = this.deps.createFF ? this.deps.createFF() : new FFmpeg();
           ff.on("log", ({ message }) => { if (this.log.length > 400) this.log.splice(0, 200); this.log.push(message); this.onLogLine?.(message); });
           this.pending = ff;
           await ff.load({ coreURL, wasmURL });
@@ -161,7 +175,7 @@ export class VideoEngine {
   async probe(file: File): Promise<VideoInfo> {
     const release = this.acquire("probe");
     try {
-      await this.load();
+      await this.load(undefined, release);
       const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "");
       const name = `input.${ext || "mp4"}`;
       await this.put(file, name);
@@ -175,25 +189,33 @@ export class VideoEngine {
 
   // ── low-level access for the video-cleanup pipeline (additive; the editor does not use these) ──
   /** Copies the user's file into the engine's memory filesystem (read only; the File itself is never modified). */
-  async useInput(file: File): Promise<string> {
-    await this.load();
+  async useInput(lease: Lease, file: File): Promise<string> {
+    this.guard(lease, false);
+    await this.load(undefined, lease);
     const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
     const name = `input.${ext}`;
     await this.put(file, name);
     return name;
   }
   /** Runs ffmpeg and returns its exit code with the log text. Throws only if the engine itself is gone. */
-  async exec(args: string[], onLine?: (line: string) => void): Promise<{ code: number; log: string }> {
+  async exec(lease: Lease, args: string[], onLine?: (line: string) => void): Promise<{ code: number; log: string }> {
+    this.guard(lease, false);
     if (!this.ff) throw new VideoError("engine_load", "The video engine is not running.");
     this.log = []; this.onLogLine = onLine ?? null;
     try { const code = await this.ff.exec(args); return { code, log: this.log.join("\n") }; }
     finally { this.onLogLine = null; }
   }
-  async writeBytes(name: string, data: Uint8Array) { if (!this.ff) throw new VideoError("engine_load", "The video engine is not running."); try { await this.ff.writeFile(name, data); } catch (e) { throw explainFailure("", e); } }
-  async readBytes(name: string): Promise<Uint8Array> { if (!this.ff) throw new VideoError("engine_load", "The video engine is not running."); return (await this.ff.readFile(name)) as Uint8Array; }
-  async removeFile(name: string) { try { await this.ff?.deleteFile(name); } catch { /* already gone */ } }
+  async writeBytes(lease: Lease, name: string, data: Uint8Array) { this.guard(lease, false); if (!this.ff) throw new VideoError("engine_load", "The video engine is not running."); try { await this.ff.writeFile(name, data); } catch (e) { throw explainFailure("", e); } }
+  async readBytes(lease: Lease, name: string): Promise<Uint8Array> { this.guard(lease, false); if (!this.ff) throw new VideoError("engine_load", "The video engine is not running."); return (await this.ff.readFile(name)) as Uint8Array; }
+  async removeFile(lease: Lease, name: string) { this.guard(lease, false); try { await this.ff?.deleteFile(name); } catch { /* already gone */ } }
 
-  async terminate() {
+  /** Stops the engine. While an operation owns it only that owner (passing its lease) may do this, which is how the owner is cancelled promptly; anyone else gets engine_busy and changes nothing. */
+  async terminate(lease?: Lease) {
+    this.guard(lease, true);
+    this.forceTerminate();
+  }
+  /** Unconditional shutdown, for the engine's own cleanup paths (teardownIfIdle after its own check, dispose). Never exposed as a way for a caller to evict an owner. */
+  private forceTerminate() {
     this.gen++;                                  // a load() still in flight will notice and drop its instance
     this.pending?.terminate(); this.pending = null;
     this.ff?.terminate();
@@ -201,7 +223,7 @@ export class VideoEngine {
   }
 
   /** The editor is going away: shut down and drop any ownership, so a stale release can never leave the engine permanently busy. */
-  async dispose() { await this.terminate(); this.owner = null; this.ownerOp = null; }
+  async dispose() { this.forceTerminate(); this.owner = null; this.ownerOp = null; }
 
   async export(file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal } = {}): Promise<VideoExportResult> {
     const t0 = performance.now();
@@ -211,12 +233,12 @@ export class VideoEngine {
     const total = segs.reduce((n, s) => n + (s.end - s.start), 0);
     if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled.");
     const release = this.acquire("export");   // after every check that needs no engine, so a refusal never touches it
-    try { return await this.runExport(file, info, srcHeight, settings, opts, segs, total, t0); }
+    try { return await this.runExport(release, file, info, srcHeight, settings, opts, segs, total, t0); }
     finally { release(); }
   }
 
-  private async runExport(file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal }, segs: Segment[], total: number, t0: number): Promise<VideoExportResult> {
-    await this.load();
+  private async runExport(lease: Lease, file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal }, segs: Segment[], total: number, t0: number): Promise<VideoExportResult> {
+    await this.load(undefined, lease);
     const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
     const inName = `input.${ext}`;
     await this.put(file, inName);
@@ -228,7 +250,7 @@ export class VideoEngine {
     const scale = settings.maxHeight > 0 && srcHeight > settings.maxHeight ? settings.maxHeight : 0;
     const wantsCopy = settings.trimMode === "fast" && segs.length === 1 && !scale && settings.quality === "high" && settings.crf === undefined
       && (info.vcodec === "h264" || info.vcodec === "hevc") && (!info.acodec || info.acodec === "aac" || info.acodec === "mp3");
-    const abort = () => { void this.terminate(); };
+    const abort = () => { this.terminate(lease).catch(() => { /* the export already ended and another operation owns the engine: it must not be cancelled by a late abort */ }); };
     opts.signal?.addEventListener("abort", abort, { once: true });
 
     let done = 0;
@@ -287,7 +309,7 @@ export class VideoEngine {
   async frameToJpeg(file: File, info: VideoInfo, time: number): Promise<Blob> {
     const release = this.acquire("frame capture");
     try {
-      await this.load();
+      await this.load(undefined, release);
       const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
       await this.put(file, `input.${ext}`);
       this.log = [];
