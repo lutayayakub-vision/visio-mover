@@ -60,6 +60,10 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
   const [saved, setSaved] = useState<string | null>(null);
   const [thumb, setThumb] = useState<{ blob: Blob; url: string; time: number } | null>(null);
   const [thumbBusy, setThumbBusy] = useState(false);
+  // The engine runs ONE operation at a time. `opRef` is the synchronous guard (state updates land a render later, so two clicks in the same tick could both pass a disabled-button check);
+  // `capturing` is the visible state for the frame-capture fallback, which uses the engine.
+  const opRef = useRef<"capture" | "export" | null>(null);
+  const [capturing, setCapturing] = useState(false);
   const [thumbSaved, setThumbSaved] = useState<string | null>(null);
 
   const busy = phase !== "idle";
@@ -129,7 +133,10 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
   const removeClip = (i: number) => setSegs((a) => (a.length > 1 ? a.filter((_, j) => j !== i) : a));
 
   // ───── process / export ─────
+  const BUSY_MSG = "Another video operation is still running. Wait for it to finish, then try again.";
   const process = async () => {
+    if (opRef.current) { toast("info", opRef.current === "capture" ? "A frame capture is still running. Export will be available as soon as it finishes." : BUSY_MSG); return; }
+    opRef.current = "export";
     setProcError(null); setSaved(null); setProgress(0);
     if (result) { URL.revokeObjectURL(result.url); setResult(null); }
     const c = new AbortController(); ctl.current = c;
@@ -145,8 +152,8 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
       setResult({ r, key, url: URL.createObjectURL(r.blob) });
     } catch (e) {
       if (e instanceof VideoError && e.code === "cancelled") toast("info", "Processing cancelled.");
-      else setProcError(e instanceof Error ? e.message : "Processing failed.");
-    } finally { setPhase("idle"); ctl.current = null; }
+      else setProcError(e instanceof VideoError && e.code === "engine_busy" ? BUSY_MSG : e instanceof Error ? e.message : "Processing failed.");
+    } finally { setPhase("idle"); ctl.current = null; opRef.current = null; }
   };
   const cancel = () => { ctl.current?.abort(); };
 
@@ -169,6 +176,8 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
   // ───── thumbnails ─────
   const grab = async () => {
     const v = videoRef.current; if (!v) return;
+    if (opRef.current) { toast("info", BUSY_MSG); return; }
+    opRef.current = "capture"; setCapturing(true);
     v.pause(); setThumbBusy(true); setThumbSaved(null);
     const t = v.currentTime;
     try {
@@ -182,8 +191,8 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
         blob = await eng.frameToJpeg(source.file, i, t);
       }
       setThumb({ blob, url: URL.createObjectURL(blob), time: t });
-    } catch (e) { toast("error", e instanceof Error ? e.message : "Couldn't capture that frame."); setPhase("idle"); }
-    finally { setThumbBusy(false); }
+    } catch (e) { toast("error", e instanceof VideoError && e.code === "engine_busy" ? BUSY_MSG : e instanceof Error ? e.message : "Couldn't capture that frame."); setPhase("idle"); }
+    finally { setThumbBusy(false); setCapturing(false); opRef.current = null; }
   };
   const thumbName = () => editedName(baseName, "jpg", `thumb-${Math.round((thumb?.time ?? 0) * 10) / 10}s`);
   const saveThumb = async () => {
@@ -205,7 +214,7 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
 
   const sizeDelta = result ? Math.round((1 - result.r.blob.size / source.file.size) * 100) : 0;
   const longWarn = duration / 60 > profile.maxMinutesComfortable;
-  const canGo = !busy && !rangeProblem;
+  const canGo = !busy && !capturing && !rangeProblem;
 
   return (
     <div className="st-layout">
@@ -288,7 +297,7 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
           <label className="st-check"><input type="checkbox" checked={st.removeAudio} onChange={(e) => set((s) => ({ ...s, removeAudio: e.target.checked }))} disabled={busy} /><span>Remove audio</span></label>
           <label className="st-check"><input type="checkbox" checked={st.trimMode === "fast"} onChange={(e) => set((s) => ({ ...s, trimMode: e.target.checked ? "fast" : "precise" }))} disabled={busy} /><span>Fast trim (no re-encode; may start up to a few seconds early)</span></label>
 
-          {!busy && <button className="btn btn-primary btn-md st-wide" onClick={process} disabled={!canGo} data-testid="process"><span>{result && !stale ? "Export again" : "Export video"}</span></button>}
+          {!busy && <button className="btn btn-primary btn-md st-wide" onClick={process} disabled={!canGo} aria-busy={capturing} data-testid="process"><span>{capturing ? "Capturing frame…" : result && !stale ? "Export again" : "Export video"}</span></button>}
           {phase === "engine" && <ProgressBar value={engineProgress} label="Downloading the video engine (one time, about 31 MB)" />}
           {phase === "working" && <ProgressBar value={progress} label="Processing video" />}
           {busy && <button className="btn btn-ghost btn-sm" onClick={cancel}><span>Cancel</span></button>}

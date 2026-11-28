@@ -260,6 +260,35 @@ await page.waitForSelector("[data-tool=video] [data-testid=thumb-result] img", {
 await clickText(page, "[data-tool=video] [data-testid=thumb-result] button", "Download JPG");
 const fTh = await waitFile(dlTh);
 ok("thumbnail extracted & downloaded as a valid JPG", !!fTh && (() => { const i = pil(fTh); return i.f === "JPEG" && i.w === 640 && i.h === 360; })(), fTh || "");
+// Export vs. the ffmpeg frame-capture fallback (Test-3A remaining fix 3). Real UI, real engine; the canvas path is made to fail so the fallback (which owns the engine) runs.
+{
+  await page.evaluate(() => {
+    window.__origToBlob = HTMLCanvasElement.prototype.toBlob; HTMLCanvasElement.prototype.toBlob = function (cb) { cb(null); };
+    const rec = window.__rec = { states: new Set(), processing: false, toasts: new Set() };
+    const sample = () => { const b = document.querySelector("[data-tool=video] [data-testid=process]"); if (b) rec.states.add(`${b.disabled ? "disabled" : "enabled"}|${b.textContent}`); if (/Processing video/.test(document.body.innerText)) rec.processing = true; document.querySelectorAll(".toast").forEach((t) => rec.toasts.add(`${t.getAttribute("role")}: ${t.textContent}`)); };
+    window.__mo = new MutationObserver(sample); window.__mo.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true }); sample();
+  });
+  const srcBefore = await page.$eval("[data-tool=video] [data-testid=thumb-result] img", (i) => i.src);
+  await page.$eval("[data-tool=video] [data-testid=source-video]", (v) => { v.currentTime = 4.0; }); await sleep(500);
+  // one synchronous tick: Capture, then an ordinary-looking click on Export before React has re-rendered
+  const clicked = await page.evaluate(() => { const g = document.querySelector("[data-tool=video] [data-testid=grab]"), p = document.querySelector("[data-tool=video] [data-testid=process]"); const pe = !p.disabled; g.click(); p.click(); return { exportWasEnabled: pe }; });
+  // The capture must END (frame captured, or a clean error): wait for the busy state to be seen and then to clear. NOTE: on this fixture (clip.mp4) the ffmpeg fallback itself currently crashes inside
+  // ffmpeg.wasm ("memory access out of bounds"; pre-existing, identical on e213329), so the realistic outcome here is a clean failure; this test checks the Export/busy behaviour, not the fallback's success.
+  let capErr = null;
+  try {
+    await page.waitForFunction(() => [...window.__rec.states].some((x) => /^disabled\|Capturing frame…$/.test(x)), { timeout: 15000 });
+    await page.waitForFunction(() => { const b = document.querySelector("[data-tool=video] [data-testid=process]"); return b && !b.disabled && !/Capturing/.test(b.textContent); }, { timeout: 90000 });
+  } catch (e) { capErr = e.message; }
+  if (capErr) console.log("DIAG capture did not finish:", await page.evaluate(() => ({ toasts: [...window.__rec.toasts], states: [...window.__rec.states] })));
+  const gotFrame = await page.evaluate((b) => { const i = document.querySelector("[data-tool=video] [data-testid=thumb-result] img"); return !!i && i.src !== b; }, srcBefore);
+  await sleep(500);
+  const fin = await page.evaluate(() => { const b = document.querySelector("[data-tool=video] [data-testid=process]"); HTMLCanvasElement.prototype.toBlob = window.__origToBlob; window.__mo.disconnect(); return { states: [...window.__rec.states], processing: window.__rec.processing, disabled: b.disabled, text: b.textContent, alerts: [...window.__rec.toasts, ...[...document.querySelectorAll("[role=alert]")].map((e) => e.textContent)], body: document.body.innerText }; });
+  ok("frame-capture fallback: Export is disabled and says 'Capturing frame…' while the engine is in use", fin.states.some((x) => /^disabled\|Capturing frame…$/.test(x)), JSON.stringify(fin.states));
+  ok("an Export click in the same tick as Capture is ignored: Export never started (no 'Processing video'), and the user sees no engine_busy / 'video engine is busy' error", clicked.exportWasEnabled && !fin.processing && !fin.alerts.some((a) => /busy/i.test(a)) && !/video engine is busy/i.test(fin.body), JSON.stringify({ ...clicked, processing: fin.processing, alerts: fin.alerts }));
+  const cleanFail = fin.alerts.some((x) => /Couldn't capture that frame|capture/i.test(x)) && !fin.alerts.some((x) => /busy/i.test(x));
+  ok(`the capture ended in a terminal state through the ffmpeg fallback: ${gotFrame ? "frame captured" : "clean error shown (pre-existing wasm crash on this clip)"}; it did not hang and did not report a busy engine`, !capErr && (gotFrame || cleanFail), JSON.stringify({ capErr, gotFrame, alerts: fin.alerts }));
+  ok("afterwards Export is enabled again with its normal label (busy state reset in finally)", !fin.disabled && /^Export/.test(fin.text), `${fin.disabled} ${fin.text}`);
+}
 await page.screenshot({ path: `${OUT}/desktop-video-done.png`, fullPage: true });
 
 // ── tabs keep each editor's state ──
