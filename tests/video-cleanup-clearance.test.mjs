@@ -46,6 +46,19 @@ for (const name of ["edge_left_5", "edge_right_5", "edge_top_5", "edge_bottom_5"
 }
 ok(`the exact-5 px cases produced real evidence: ${refusedMarginal} marginal refusals, ${acceptedAtEdge} acceptances (same code path as before this change)`, refusedMarginal >= 1);
 
+console.log("\nC. final safety net (END TO END, synthetic fixtures): generic refusal, no invented geometry");
+// At the default clearance (margin + 1) the net is unreachable (tests/safety-net.test.ts shows this by property; here no default-setting run ever reports it).
+// It becomes reachable when the clearance equals the margin (debug.clearanceExtra 0): graze_top_3 (true room 4) passes containment but its cleaned area touches the border.
+let netAtDefault = 0;
+for (const d of [0, 1, 2, 3, 4]) { const r = await run(`graze_top_${d}`); if (r.details?.safetyNet) netAtDefault++; }
+ok("default settings: none of 5 grazing runs reaches the safety net (it is not reachable by an ordinary user)", netAtDefault === 0);
+const net = await run("graze_top_3", { clearanceExtra: 0 });
+ok("reachable configuration (clearanceExtra 0): refused as region_clipped with safetyNet true", !net.ok && net.code === "region_clipped" && net.details?.safetyNet === true, `${net.code} ${net.message?.slice(0, 120)}`);
+ok("it carries no invented geometry: no worst, no needs, no suggested area, suggestionFits false, not labelled exact", net.details && !("worst" in net.details) && !("needs" in net.details) && !("exact" in net.details) && net.details.suggestedRegion === null && net.details.suggestionFits === false);
+ok("the message is generic: names frames, says it cannot say how much room is needed, asks to enlarge the area or mark the object; no pixel numbers, no 'Enlarge the working area to x'", /reaches the border/.test(net.message ?? "") && /cannot be determined/.test(net.message) && /Enlarge the working area, or mark the object/.test(net.message) && !/\d+ px/.test(net.message) && !/working area to x/.test(net.message), net.message?.slice(0, 260));
+ok("only measured sides are mentioned (the top, where the object grazes), never the old fabricated 2 px on all four sides", net.details?.sides?.join() === "top" && /top border/.test(net.message) && !/left|right|bottom/.test(net.message.replace(/[^.]*Enlarge[^.]*\./, "")) && !/2 px/.test(net.message), JSON.stringify(net.details?.sides));
+ok("the refusal is clean: no engine left running, nothing produced", net.engineReady === false && (net.pool === null || net.pool.alive === 0), JSON.stringify(net.pool));
+
 // (keyframe exactness itself is pinned in tests/containment-report.test.ts: a violation ON a keyframe reports the exact whole-pixel shortfall)
 
 console.log(`\n${total - bad}/${total} passed${bad ? "  FAILED: " + failures.join("; ") : ""}`);

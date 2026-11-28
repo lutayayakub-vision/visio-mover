@@ -471,6 +471,19 @@ export function masksTouchInteriorEdge(masks: Uint8Array[], w: number, h: number
   return bad;
 }
 
+/** Which interior sides the given masks actually touch (measured, descriptive only: a mask cut off by the border says nothing about how far the object really extends). */
+export function interiorSidesTouched(masks: Uint8Array[], w: number, h: number, edges: RegionEdges, frames?: number[]): Array<"left" | "top" | "right" | "bottom"> {
+  const hit = { left: false, top: false, right: false, bottom: false };
+  for (const t of frames ?? masks.map((_, i) => i)) {
+    const m = masks[t]; if (!m) continue;
+    if (edges.left && !hit.left) for (let y = 0; y < h; y++) if (m[y * w]) { hit.left = true; break; }
+    if (edges.right && !hit.right) for (let y = 0; y < h; y++) if (m[y * w + w - 1]) { hit.right = true; break; }
+    if (edges.top && !hit.top) for (let x = 0; x < w; x++) if (m[x]) { hit.top = true; break; }
+    if (edges.bottom && !hit.bottom) for (let x = 0; x < w; x++) if (m[(h - 1) * w + x]) { hit.bottom = true; break; }
+  }
+  return (["left", "top", "right", "bottom"] as const).filter((k) => hit[k]);
+}
+
 /** the mask for one frame (null when the object is absent or lost) */
 export function maskAt(r: TrackResult, t: number): Uint8Array | null {
   const f = r.frames[t];

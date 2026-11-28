@@ -2,7 +2,7 @@
 // Runs tracking and temporal reconstruction off the main thread. Cancelling = terminating this worker (see pool.ts).
 import { reconstructVideo, dilateMask, TemporalError, type TemporalOptions } from "./temporal";
 import { certifyMotion, type Certificate } from "./motionCert";
-import { trackObject, resolveMasks, checkContainment, masksTouchInteriorEdge, TrackError, type RegionEdges } from "../track/tracker";
+import { trackObject, resolveMasks, checkContainment, masksTouchInteriorEdge, interiorSidesTouched, TrackError, type RegionEdges } from "../track/tracker";
 
 export type TrackTask = { kind: "track"; w: number; h: number; frames: ArrayBuffer[]; keyframes: Array<{ frame: number; mask: ArrayBuffer | null; absent?: boolean }>; margin: number; edges?: RegionEdges; clearance?: number };
 export type ReconTask = { kind: "reconstruct"; w: number; h: number; frames: ArrayBuffer[]; masks: ArrayBuffer[]; range: [number, number]; opts: Pick<TemporalOptions, "onInsufficient" | "seed" | "spatialOnly"> };
@@ -34,7 +34,7 @@ ctx.onmessage = (e: MessageEvent<WorkerTask>) => {
       if (!cont.ok) throw new TrackError("region_clipped", `The object does not fit inside the working area on ${cont.violations.length} frame${cont.violations.length > 1 ? "s" : ""}.`, { frames: cont.violations.map((v) => v.frame), worst: cont.worst, needs: cont.needs, exact: cont.exact, marginal: cont.marginal, perFrame: cont.violations.slice(0, 200) });
       const masks = resolveMasks(r).map((x) => dilateMask(x ?? new Uint8Array(m.w * m.h), m.w, m.h, m.margin));
       const touching = masksTouchInteriorEdge(masks, m.w, m.h, edges);
-      if (touching.length) throw new TrackError("region_clipped", `The cleaned area reaches the border of the working area on ${touching.length} frames.`, { frames: touching, worst: { left: 2, top: 2, right: 2, bottom: 2 } });
+      if (touching.length) throw new TrackError("region_clipped", `The cleaned area reaches the border of the working area on ${touching.length} frames.`, { frames: touching, safetyNet: true, sides: interiorSidesTouched(masks, m.w, m.h, edges, touching) });   // measured facts only: no shortfall, no suggested area
       const bufs = masks.map((x) => x.buffer as ArrayBuffer);
       reply({ type: "done", kind: "track", masks: bufs, warnings: r.warnings.map((w) => ({ code: w.code, message: w.message })), counts: r.counts, cameraMoving: r.camera.moving, ms: r.stats.ms.total }, bufs);
     } else if (m.kind === "certify") {

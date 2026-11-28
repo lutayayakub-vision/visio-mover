@@ -94,14 +94,26 @@ export function suggestRegion(region: Region, worst: { left: number; top: number
 const spanText = (ms: number) => (ms < 120_000 ? `${Math.max(1, Math.round(ms / 1000))} seconds` : `${Math.round(ms / 60_000)} minutes`);
 /** how sure the tracker is about the shortfall (see ContainmentReport): absent = treat every number as exact (old behaviour, e.g. the final safety net) */
 export type ClearanceInfo = { needs: { left: number; top: number; right: number; bottom: number }; exact: boolean; marginal: boolean };
+const frameRanges = (frames: number[]): string[] => {
+  const ranges: string[] = []; let a = frames[0], b = a;
+  for (const f of frames.slice(1).concat([Infinity])) { if (f === b + 1) { b = f; continue; } ranges.push(a === b ? `${a}` : `${a}–${b}`); a = f; b = f; }
+  return ranges;
+};
+/** The final safety net (the cleaned area itself reaches an inner border although the containment check passed): the real geometry is NOT known here, so this says only what was measured
+ *  (which frames, which sides) and gives no shortfall and no suggested area. */
+export function safetyNetError(frames: number[], sides?: string[]): VideoCleanupError {
+  const r = frameRanges(frames), where = `${frames.length} frame${frames.length > 1 ? "s" : ""} (${r.slice(0, 6).join(", ")}${r.length > 6 ? ", …" : ""})`;
+  const at = sides?.length ? ` (touching the ${sides.join(" and ")} border)` : "";
+  return new VideoCleanupError("region_clipped", `The area that would be cleaned reaches the border of the working area on ${where}${at}, so the result could not be guaranteed. How much more room is needed cannot be determined here. Enlarge the working area, or mark the object yourself on the frame where it is closest to the edge, and try again. Nothing was cleaned up or saved.`,
+    { frames, safetyNet: true, ...(sides?.length ? { sides } : {}), suggestedRegion: null, suggestionFits: false });
+}
 /** The refusal for an object that comes too close to / crosses an inner edge of the working area, with a suggested larger area that is only called "fitting" when the real planner would accept it. */
 export function clippedError(frames: number[], worst: { left: number; top: number; right: number; bottom: number }, region: Region, W: number, H: number, N: number, limits: CleanupVideoLimits, timeScale = 1, clear?: ClearanceInfo, extra?: string): VideoCleanupError {
   const sides = (["left", "top", "right", "bottom"] as const).filter((k) => worst[k] > 0);
   const needs = clear?.needs ?? worst, estimated = clear ? !clear.exact : false;
   const confirmed = sides.filter((k) => needs[k] > 0), within = sides.filter((k) => needs[k] === 0);
   const list = confirmed.map((k) => `${estimated ? "about " : ""}${needs[k]} px at the ${k}`).join(", ");
-  const ranges: string[] = []; let a = frames[0], b = a;
-  for (const f of frames.slice(1).concat([Infinity])) { if (f === b + 1) { b = f; continue; } ranges.push(a === b ? `${a}` : `${a}–${b}`); a = f; b = f; }
+  const ranges = frameRanges(frames);
   const sug = suggestRegion(region, worst, W, H);
   const blocked = sug ? checkRegionLimits(sug, N, W * H, limits, timeScale) : null;   // the very check planCleanup applies when the suggestion is used
   const fits = !!sug && !blocked;
@@ -311,7 +323,7 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
       keyframes: kfs.map((k) => ({ frame: k.frame, mask: k.mask ? (k.mask.slice().buffer as ArrayBuffer) : null, absent: k.absent })) };
     let tr: Extract<WorkerReply, { type: "done"; kind: "track" }>;
     try { tr = await pool.run<Extract<WorkerReply, { type: "done"; kind: "track" }>>(trackMsg, [...trackMsg.frames, ...trackMsg.keyframes.map((k) => k.mask).filter((b): b is ArrayBuffer => !!b)], (f) => progress("track", 0.15 + 0.05 * f, "Following the object")); } catch (e) {
-      if (e instanceof PoolError && e.code === "region_clipped") { const d = e.details as { frames: number[]; worst: { left: number; top: number; right: number; bottom: number } } & Partial<ClearanceInfo>; throw clippedError(d.frames, d.worst, region, W, info.height, N, limits, dbg?.timeModelScale ?? 1, d.needs ? { needs: d.needs, exact: d.exact ?? true, marginal: d.marginal ?? false } : undefined); }
+      if (e instanceof PoolError && e.code === "region_clipped") { const d0 = e.details as { frames: number[]; safetyNet?: boolean; sides?: string[]; needs?: unknown }; if (d0.safetyNet || !d0.needs) throw safetyNetError(d0.frames, d0.sides); const d = e.details as { frames: number[]; worst: { left: number; top: number; right: number; bottom: number } } & Partial<ClearanceInfo>; throw clippedError(d.frames, d.worst, region, W, info.height, N, limits, dbg?.timeModelScale ?? 1, { needs: d.needs!, exact: d.exact ?? true, marginal: d.marginal ?? false }); }
       throw e;
     }
     const masks = tr.masks.map((b) => new Uint8Array(b));
