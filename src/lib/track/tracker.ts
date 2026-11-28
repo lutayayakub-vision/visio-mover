@@ -401,21 +401,18 @@ export function trackObject(frames: Frame[], w: number, h: number, keyframes: Ke
 export type RegionEdges = { left: boolean; top: boolean; right: boolean; bottom: boolean };
 export type SideAmounts = { left: number; top: number; right: number; bottom: number };
 /**
- * Tracker offsets were measured within 0.096 px of the truth on integer-truth fixtures (tests/containment-report.test.ts). This is used ONLY to word messages
- * ("about N px", "cannot be confirmed"); it never accepts or refuses anything: the accept rule above is the exact room >= clearance, with no tolerance.
- */
-export const TRACK_NOISE_PX = 0.1;
-/**
  * over   = whole pixels the region must grow (rounded UP: conservative; sizes the suggestion). Unchanged.
  * exact  = the frame is a user keyframe (its mask and position are the user's own, offset 0), as opposed to a tracker estimate.
  * short  = the unrounded shortfall of the position used.
- * needs  = what to tell the user: exact for keyframes, otherwise the shortfall with the tracker's measurement noise taken off, rounded up (0 = cannot be confirmed).
+ * needs  = the shortfall that may be SHOWN to the user as a number: the exact whole-pixel shortfall for a user keyframe (its position is the user's own mask), and ALWAYS 0 for a tracked,
+ *          interpolated or re-entry position. Those are estimates and no error bound has been established for them, so no pixel count is presented as reliable; 0 means "cannot be confirmed".
+ *          This never affects whether a frame is accepted or refused (that is `over`, unchanged).
  */
 export type ContainmentViolation = { frame: number; over: SideAmounts; exact: boolean; short: SideAmounts; needs: SideAmounts };
 export type ContainmentReport = { ok: boolean; violations: ContainmentViolation[]; worst: SideAmounts; checked: number;
   /** every violating frame is a keyframe (true when there is no violation) */ exact: boolean;
-  /** violations exist, all on tracked frames, and none is more than the tracker's noise away from the required room: the position cannot confirm a real shortfall */ marginal: boolean;
-  /** per side, the largest `needs` over the violating frames (for the message) */ needs: SideAmounts };
+  /** violations exist and none is on a user keyframe: every violating position is an estimate, so no shortfall can be confirmed (nothing numeric is shown) */ marginal: boolean;
+  /** per side, the largest `needs` over the violating frames: non-zero only where a user keyframe itself is too close (for the message) */ needs: SideAmounts };
 /**
  * The tracker only sees the part of the object that is inside the working area, and the masks it hands on are clipped by the area's borders.
  * So containment is judged on the UNCLIPPED object: the anchor keyframe's selection (which lies fully inside) moved by the tracked offset of each frame.
@@ -449,12 +446,12 @@ export function checkContainment(r: TrackResult, edges: RegionEdges, clearance: 
         right: edges.right ? Math.max(0, b[2] + dx - (w - 1 - clearance)) : 0, bottom: edges.bottom ? Math.max(0, b[3] + dy - (h - 1 - clearance)) : 0,
       };
       const n: SideAmounts = { left: 0, top: 0, right: 0, bottom: 0 };
-      for (const k of ["left", "top", "right", "bottom"] as const) n[k] = over[k] === 0 ? 0 : exact ? over[k] : Math.max(0, Math.min(over[k], Math.ceil(short[k] - TRACK_NOISE_PX)));
+      for (const k of ["left", "top", "right", "bottom"] as const) n[k] = over[k] === 0 || !exact ? 0 : over[k];
       violations.push({ frame: t, over, exact, short, needs: n });
       for (const k of ["left", "top", "right", "bottom"] as const) { if (over[k] > worst[k]) worst[k] = over[k]; if (n[k] > needs[k]) needs[k] = n[k]; }
     }
   });
-  const marginal = violations.length > 0 && violations.every((v) => !v.exact) && needs.left + needs.top + needs.right + needs.bottom === 0;
+  const marginal = violations.length > 0 && violations.every((v) => !v.exact);
   return { ok: violations.length === 0, violations, worst, checked, exact: violations.every((v) => v.exact), marginal, needs };
 }
 /** final safety net on the masks that will actually be cleaned: none may reach an interior border of the working area */

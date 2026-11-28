@@ -67,8 +67,9 @@ for (const [name, side] of [["cross_top", "top"], ["cross_bottom", "bottom"], ["
   ok(`${name}: refused as region_clipped, no output, original unchanged, workers 0, ffmpeg torn down`, refusalSafe(r) && r.code === "region_clipped", `${r.code}`);
   const got = new Set(r.details?.frames ?? []);
   ok(`${name}: every frame where the true object is too close/crossing is reported (${must.length} true, ${got.size} reported)`, must.every((t) => got.has(t)) && got.size <= must.length + 4);
-  ok(`${name}: message names the frames, the side(s) and the needed room, says nothing was saved, gives a suggested area`, /frames? \(/.test(r.message) && /needs .*px at the/.test(r.message) && /Nothing was cleaned up or saved/.test(r.message) && !!r.details?.suggestedRegion, r.message?.slice(0, 200));
-  for (const s of side.split(" and ")) ok(`${name}: names the ${s} side`, new RegExp(`px at the ${s}`).test(r.message));
+  // (wording changed with Test-3A remaining fix 4: these are TRACKED positions, so the message names frames and sides and says the position cannot be confirmed, but gives no pixel count)
+  ok(`${name}: message names the frames and the side(s), says the position cannot be confirmed (no pixel count), says nothing was saved, gives a suggested area`, /frames? \(/.test(r.message) && /cannot be confirmed/.test(r.message) && !/\d+ px (at|more)/.test(r.message) && !/needs (at least |about )?\d/.test(r.message) && /Nothing was cleaned up or saved/.test(r.message) && !!r.details?.suggestedRegion, r.message?.slice(0, 200));
+  for (const s of side.split(" and ")) ok(`${name}: names the ${s} side`, new RegExp(`boundary \\([^)]*\\b${s}\\b`).test(r.message));
   if (r.details?.suggestedRegion) {
     const again = await run(name, { region: r.details.suggestedRegion });
     ok(`${name}: re-running with the SUGGESTED area succeeds, status ok, no red left, no halo (closed loop)`, again.ok && again.status === "ok" && again.ev.red_left_max === 0 && again.ev.halo_max === 0, again.ok ? JSON.stringify(r.details.suggestedRegion) + " " + JSON.stringify(again.ev) + " " + again.status : again.code + ": " + again.message?.slice(0, 120));
@@ -83,7 +84,7 @@ for (const [name, side] of [["cross_top", "top"], ["cross_bottom", "bottom"], ["
   ok("working area whose left side is the video border: that side is exempt, cleanup succeeds", r.ok && r.status === "ok" && r.ev.red_left_max === 0, r.ok ? "" : `${r.code}: ${r.message}`); }
 // the extra mask margin counts: a larger margin needs more room
 { const r = await run("graze_top_6", { req: { maskMargin: 8 } });
-  ok("larger mask margin (8) needs more room: d=6 is refused, with 'at the top'", refusalSafe(r) && r.code === "region_clipped" && /px at the top/.test(r.message), r.message?.slice(0, 120)); }
+  ok("larger mask margin (8) needs more room: d=6 is refused, naming the top boundary", refusalSafe(r) && r.code === "region_clipped" && /boundary \([^)]*\btop\b/.test(r.message) && !/\d+ px (at|more)/.test(r.message), r.message?.slice(0, 120)); }
 // suggested area helper
 { const s = await page.evaluate(() => window.C.suggestRegion({ x: 200, y: 100, w: 240, h: 160 }, { left: 0, top: 16, right: 0, bottom: 0 }, 640, 360));
   ok("suggestRegion grows only the short side (top 16+4 slack, even-aligned), inside the video", s.x === 200 && s.y === 80 && s.w === 240 && s.h === 180, JSON.stringify(s));

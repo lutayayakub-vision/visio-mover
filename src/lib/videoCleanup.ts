@@ -110,9 +110,9 @@ export function safetyNetError(frames: number[], sides?: string[]): VideoCleanup
 /** The refusal for an object that comes too close to / crosses an inner edge of the working area, with a suggested larger area that is only called "fitting" when the real planner would accept it. */
 export function clippedError(frames: number[], worst: { left: number; top: number; right: number; bottom: number }, region: Region, W: number, H: number, N: number, limits: CleanupVideoLimits, timeScale = 1, clear?: ClearanceInfo, extra?: string): VideoCleanupError {
   const sides = (["left", "top", "right", "bottom"] as const).filter((k) => worst[k] > 0);
-  const needs = clear?.needs ?? worst, estimated = clear ? !clear.exact : false;
+  const needs = clear?.needs ?? worst, mixed = clear ? !clear.exact : false;   // mixed: some violating frames are only estimated (tracker), so a number from a keyframe is a lower bound
   const confirmed = sides.filter((k) => needs[k] > 0), within = sides.filter((k) => needs[k] === 0);
-  const list = confirmed.map((k) => `${estimated ? "about " : ""}${needs[k]} px at the ${k}`).join(", ");
+  const list = confirmed.map((k) => `${needs[k]} px at the ${k}`).join(", ");   // only ever exact keyframe shortfalls: tracked positions carry needs 0 and are never given a number
   const ranges = frameRanges(frames);
   const sug = suggestRegion(region, worst, W, H);
   const blocked = sug ? checkRegionLimits(sug, N, W * H, limits, timeScale) : null;   // the very check planCleanup applies when the suggestion is used
@@ -123,9 +123,9 @@ export function clippedError(frames: number[], worst: { left: number; top: numbe
     : "The object leaves the video there: correct the selection or choose a shorter part of the clip.";
   const where = `${frames.length} frame${frames.length > 1 ? "s" : ""} (${ranges.slice(0, 6).join(", ")}${ranges.length > 6 ? ", …" : ""})`;
   const body = confirmed.length === 0
-    // the tracker's position is within its own measurement noise of the required room: it cannot be claimed that one more pixel is needed
-    ? `The whole object must stay inside the working area with a safety margin, but on ${where} it is within about a pixel of the required margin at the ${within.join(" and ")}. The object's position there is estimated by the tracker, which is precise to a fraction of a pixel but cannot confirm that the margin is kept. ${how} You can also mark the object yourself on the frame where it is closest to that edge: a marked frame is exact.`
-    : `The whole object must stay inside the working area, but on ${where} it comes too close to or crosses the edge: it needs ${list} more room${within.length ? ` (and is within about a pixel of the required margin at the ${within.join(" and ")})` : ""}${estimated ? `, going by the tracker's estimate of its position` : ""}. ${how}`;
+    // every violating position is an estimate: say that it cannot be confirmed, never a pixel count
+    ? `The whole object must stay inside the working area with a safety margin, but on ${where} the object's position near the working-area boundary (${within.join(" and ")}) cannot be confirmed: the tracker only estimates it, and that is not reliable enough to say how much room is missing. ${how} Or add a keyframe at the closest frame: mark the object yourself on the frame where it is closest to that edge; a marked frame is exact.`
+    : `The whole object must stay inside the working area, but on ${where} it comes too close to or crosses the edge: where you marked it, it needs ${mixed ? "at least " : ""}${list} more room${within.length ? ` (near the ${within.join(" and ")} edge its position cannot be confirmed)` : ""}${mixed ? `. On other frames its position is only estimated by the tracker and cannot be confirmed` : ""}. ${how}`;
   return new VideoCleanupError("region_clipped", `${body}${extra ? " " + extra : ""} Nothing was cleaned up or saved.`,
     { frames, worst, needs, exact: clear?.exact ?? true, marginal: clear?.marginal ?? false, suggestedRegion: sug, suggestionFits: fits, suggestionBlocked: blocked ? { code: blocked.code, ...(blocked.details ?? {}) } : null });
 }
