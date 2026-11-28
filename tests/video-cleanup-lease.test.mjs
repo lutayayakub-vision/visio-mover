@@ -1,4 +1,5 @@
 // Stage 2 / M4 Test-3A fix 1: exclusive ownership of the shared ffmpeg engine, early-refusal teardown and load races, in real headless Chrome
+// TEST KIND: INTEGRATION (real headless Chrome, real ffmpeg.wasm and workers; SYNTHETIC clips). Timing-dependent scenarios (e.g. the load/terminate race) depend on real wasm start-up timing, so the DETERMINISTIC proof of the load-generation guard is the mocked tests/video-engine-lifecycle.test.mjs; this file proves the same behaviour end to end.
 // (real ffmpeg.wasm, real Web Workers). Every scenario also checks for leaks: ffmpeg/worker threads, pool workers, in-memory temp files, unsettled promises.
 //   node tests/video-cleanup-lease.test.mjs      (needs Chrome and the moving_object fixture raw masks from the pipeline test; ~3 min)
 import { readFileSync, existsSync } from "node:fs";

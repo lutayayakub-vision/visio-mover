@@ -1,4 +1,5 @@
 // Stage 2 / M4 Test-3A fix 2: a suggested working area is called "fitting" only when the real planner would accept it (pixels, memory AND projected time).
+// TEST KIND: part A is a PROPERTY test that compares suggestionFits with planCleanup; both call the shared checkRegionLimits, so A checks the wiring and consistency, NOT the limits themselves (partly self-referential). Part B (exact time boundary) is a unit check; part C is INTEGRATION on a SYNTHETIC clip and is the independent evidence.
 // Runs in headless Chrome (the module imports ffmpeg.wasm assets); the closed-loop part also runs the real pipeline.
 //   node tests/video-cleanup-limits.test.mjs      (~2 min)
 import { readFileSync } from "node:fs";

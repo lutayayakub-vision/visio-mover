@@ -1,4 +1,5 @@
 // Stage 2 / M4 Test-3A fix 3: honest refusal messages for the object-clearance rule, end to end in headless Chrome (real ffmpeg.wasm, workers).
+// TEST KIND: INTEGRATION on SYNTHETIC fixtures (real pipeline, real ffmpeg.wasm). Expected values here come from the fixture design; the independent per-frame ground-truth check of all four sides and corners is tests/video-cleanup-groundtruth.test.mjs.
 // The 5 px rule and every accept/refuse decision are unchanged (tests/video-cleanup-containment.test.mjs, tests/containment.test.ts); this checks what the user is TOLD.
 // Fixtures: tests/video-cleanup/gen_contain.py (fixed camera, red disc grazing the top border of the working area at a chosen distance d: true room = d + 1 px).
 //   node tests/video-cleanup-clearance.test.mjs      (~4 min)
