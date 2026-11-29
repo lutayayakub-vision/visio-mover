@@ -118,6 +118,30 @@ await page.evaluate(() => {
   // D7: immediate refusal, no queue: a second acquire throws engine_busy at once, and the holder is not disturbed
   R.d7 = async () => { const { E, fakes } = mk(); const A = E.acquire("A"); await E.load(undefined, A); let c2 = null; try { E.acquire("B"); } catch (e) { c2 = e.code; } const pr = await code(E.probe(FILE())); const ex = await code(E.export(FILE(), INFO, 360, { segments: [{ start: 0, end: 5 }], quality: "balanced", maxHeight: 0, removeAudio: false, trimMode: "precise" }));
     return { c2, probe: pr, exp: ex, ready: E.ready, term: fakes[0].terminated, op: E.operation, execs: fakes[0].execs.length }; };
+
+  // ── corrective Task 1: the post-disposal race (an operation evicted by dispose() while it is awaiting inside probe/frameToJpeg/export) ──
+  const gate = () => { let go; const p = new Promise((r) => { go = r; }); return { p, go }; };
+  // E1: evicted while copying the input into the engine: "cancelled", never a TypeError; the engine stays down; a NEW session then gets a fresh engine whose file cache is NOT poisoned by the old operation
+  R.e1 = async () => { const g = gate(); const { E, fakes } = mk({ setup: (f, i) => { if (i === 0) f.writeImpl = () => g.p; } }); const o = {};
+    const old = err(E.frameToJpeg(FILE(), INFO, 1)); while (!fakes[0]?.writes.length) await tick();      // the old operation is inside writeFile
+    await E.dispose(); g.go(); const e = await old; o.old = { code: e?.code, name: e?.name, isType: e instanceof TypeError }; o.after = { ready: E.ready, busy: E.busy, term: fakes[0].terminated };
+    const r = await err(E.frameToJpeg(FILE(), INFO, 1)); o.next = { err: r?.code ?? null, instances: fakes.length, wrote: fakes[1]?.writes ?? [], ready: E.ready, busy: E.busy, term1: fakes[1]?.terminated }; return o; };
+  // E2: evicted while the input file is still being read (before any ffmpeg call): the instance is gone, and nothing dereferences it
+  R.e2 = async () => { const g = gate(); const { E, fakes } = mk(); const slow = { name: "clip.mp4", size: 16, arrayBuffer: () => g.p }; const o = {};
+    const old = err(E.probe(slow)); while (!fakes[0]) await tick(); await tick(); await tick(); await E.dispose(); g.go(new ArrayBuffer(16)); const e = await old;
+    o.old = { code: e?.code, isType: e instanceof TypeError }; o.after = { ready: E.ready, busy: E.busy }; const r = await err(E.frameToJpeg(FILE(), INFO, 1)); o.next = { err: r?.code ?? null, ready: E.ready, busy: E.busy }; return o; };
+  // E3: evicted while ffmpeg is running (exec pending): the dead worker rejects with the raw string, the caller still gets "cancelled" (not "failed", not raw); the lease is not stuck
+  R.e3 = async () => { const g = gate(); const { E, fakes } = mk({ setup: (f, i) => { if (i === 0) { f.keepExec = true; f.execImpl = () => g.p; } } }); const o = {};
+    const old = err(E.frameToJpeg(FILE(), INFO, 1)); while (!fakes[0]?.execs.length) await tick(); await E.dispose(); fakes[0].execRej("terminated"); const e = await old;
+    o.old = { code: e?.code, isType: e instanceof TypeError }; o.after = { ready: E.ready, busy: E.busy, term: fakes[0].terminated }; return o; };
+  // E4: the old operation must not corrupt a NEWER one: B acquires and loads after the eviction, then A's late failure/cleanup arrives. B keeps ownership and its instance, nothing of B's is deleted or terminated, and B's log callback survives
+  R.e4 = async () => { const g = gate(); const { E, fakes } = mk({ setup: (f, i) => { if (i === 0) { f.keepExec = true; f.execImpl = () => g.p; } } }); const o = {};
+    const old = err(E.export(FILE(), INFO, 360, { segments: [{ start: 0, end: 2 }], quality: "balanced", maxHeight: 0, removeAudio: false, trimMode: "precise" }));
+    while (!fakes[0]?.execs.length) await tick(); await E.dispose();
+    const B = E.acquire("B"); await E.load(undefined, B); let lines = 0; const run = E.exec(B, ["-i", "x"], () => { lines++; }); await tick();
+    fakes[0].execRej("terminated"); const e = await old; await tick(); await run;
+    o.old = { code: e?.code, isType: e instanceof TypeError }; o.b = { owner: E.operation, busy: E.busy, ready: E.ready, term: fakes[1].terminated, deletedByA: fakes[1].deletes.length, a0term: fakes[0].terminated };
+    B(); o.afterB = { busy: E.busy }; return o; };
 });
 const run = (n) => page.evaluate((n) => window.RC[n](), n);
 const J = JSON.stringify;
@@ -162,6 +186,16 @@ r = await run("d6");
 ok("D6 idle terminate(): no lease or a stale lease is refused (failed) and the idle instance is left alone; teardownIfIdle() is the explicit idle path", r.none === "failed" && r.stale === "failed" && r.ready && r.term === 0 && r.teardown === true && !r.afterTeardown.ready && r.afterTeardown.term === 1, J(r));
 r = await run("d7");
 ok("D7 a second operation is refused at once (engine_busy, no queue): acquire, probe and export; the holder's instance is untouched", r.c2 === "engine_busy" && r.probe === "engine_busy" && r.exp === "engine_busy" && r.ready && r.term === 0 && r.op === "A" && r.execs === 0, J(r));
+
+console.log("\nMOCKED unit tests: corrective Task 1, the post-disposal race (no real ffmpeg)");
+r = await run("e1");
+ok("E1 evicted while the input is being written: cancelled (not a TypeError); engine down, not busy, the old instance terminated; a NEW session gets a fresh instance (2nd) that RECEIVES the input (the old operation did not poison the cache) and is healthy", r.old.code === "cancelled" && !r.old.isType && !r.after.ready && !r.after.busy && r.after.term >= 1 && r.next.err === null && r.next.ready && r.next.instances === 2 && r.next.wrote.some((n) => /^input\./.test(n)) && !r.next.busy && r.next.term1 === 0, J(r));
+r = await run("e2");
+ok("E2 evicted while the input file is still being read: cancelled (not a TypeError); engine down, not busy; a new session works", r.old.code === "cancelled" && !r.old.isType && !r.after.ready && !r.after.busy && r.next.err === null && r.next.ready && !r.next.busy, J(r));
+r = await run("e3");
+ok("E3 evicted while ffmpeg is running (the dead worker rejects with a raw string): the caller gets cancelled, not failed, not raw; the lease is not stuck; the instance was terminated", r.old.code === "cancelled" && !r.old.isType && !r.after.busy && !r.after.ready && r.after.term >= 1, J(r));
+r = await run("e4");
+ok("E4 the evicted operation (export) cannot corrupt a NEWER one: B keeps ownership and its instance (not terminated, none of its files deleted by A), A reports cancelled, B releases normally", r.old.code === "cancelled" && !r.old.isType && r.b.owner === "B" && r.b.busy && r.b.ready && r.b.term === 0 && r.b.deletedByA === 0 && r.afterB.busy === false, J(r));
 
 console.log(`\n${total - bad}/${total} passed${bad ? "  FAILED: " + failures.join("; ") : ""}`);
 await browser.close(); server.stop(); process.exit(bad ? 1 : 0);

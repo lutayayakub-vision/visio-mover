@@ -184,7 +184,7 @@ export class VideoEngine {
           await (this.deps.prefetch ?? prefetchWithProgress)(wasmURL, onDownload); // visible progress; the next fetch is served from the HTTP cache
           if (g !== this.gen) throw new VideoError("cancelled", "The video engine was shut down while it was starting.");
           const ff = this.deps.createFF ? this.deps.createFF() : new FFmpeg();
-          ff.on("log", ({ message }) => { if (this.log.length > 400) this.log.splice(0, 200); this.log.push(message); this.onLogLine?.(message); });
+          ff.on("log", ({ message }) => { if (ff !== this.ff && ff !== this.pending) return; if (this.log.length > 400) this.log.splice(0, 200); this.log.push(message); this.onLogLine?.(message); });
           this.pending = ff;
           await ff.load({ coreURL, wasmURL });
           if (g !== this.gen) { ff.terminate(); throw new VideoError("cancelled", "The video engine was shut down while it was starting."); }
@@ -201,12 +201,27 @@ export class VideoEngine {
     return this.loading;
   }
 
-  private async put(file: Blob, name: string) {
-    const ff = this.ff!;
+  /** The instance the CURRENT owner may use. A lease that was removed (dispose) is refused by guard() as "cancelled"; an owner whose instance was stopped under it (its own abort, a fatal failure) gets "cancelled" too,
+   *  so no caller ever dereferences a missing instance. */
+  private instanceFor(lease: Lease): FFmpeg {
+    this.guard(lease);
+    if (!this.ff) throw new VideoError("cancelled", "The video engine was shut down.");
+    return this.ff;
+  }
+  /** True when this operation was cancelled by abort or removed by dispose(): it must report "cancelled", never a raw error. */
+  private wasCancelled(lease: Lease, signal?: AbortSignal): boolean { return !!signal?.aborted || this.evicted.has(lease); }
+  private async put(lease: Lease, file: Blob, name: string) {
+    const ff = this.instanceFor(lease);
     if (this.inputName === name && this.inputFile === file) return;
     if (this.inputName) { try { await ff.deleteFile(this.inputName); } catch { /* already gone */ } }
-    try { await this.call(ff, async () => ff.writeFile(name, new Uint8Array(await file.arrayBuffer()))); }
+    let data: Uint8Array;
+    try { data = new Uint8Array(await file.arrayBuffer()); } catch (e) { throw explainFailure("", e); }
+    this.instanceFor(lease);                                        // we may have been evicted while reading the file
+    if (this.ff !== ff) throw new VideoError("cancelled", "The video engine was shut down.");
+    try { await this.call(ff, async () => ff.writeFile(name, data)); }
     catch (e) { throw explainFailure("", e); }
+    // only record the cache for the instance that really holds the file: an old operation must never mark a NEWER instance as already holding its input
+    if (this.ff !== ff || this.owner !== lease) throw new VideoError("cancelled", "The video engine was shut down.");
     this.inputName = name; this.inputFile = file;
   }
 
@@ -220,13 +235,13 @@ export class VideoEngine {
       await this.load(opts.onDownload, release);
       const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "");
       const name = `input.${ext || "mp4"}`;
-      await this.put(file, name);
+      await this.put(release, file, name);
       this.log = [];
-      try { await this.execOn(this.ff!, ["-hide_banner", "-i", name]); } catch (e) { if (e instanceof VideoError) throw e; /* a non-zero exit without an output file is normal; the banner is what we need */ }
+      try { await this.execOn(this.instanceFor(release), ["-hide_banner", "-i", name]); } catch (e) { if (e instanceof VideoError) throw e; /* a non-zero exit without an output file is normal; the banner is what we need */ }
       const info = parseFfmpegInfo(this.log.join("\n"));
       if (!info) throw explainFailure(this.log.join("\n"));
       return info;
-    } catch (e) { if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled."); throw e; }
+    } catch (e) { if (this.wasCancelled(release, opts.signal)) throw new VideoError("cancelled", "Cancelled."); throw e; }
     finally { unwatch(); release(); }
   }
 
@@ -237,7 +252,7 @@ export class VideoEngine {
     await this.load(undefined, lease);
     const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
     const name = `input.${ext}`;
-    await this.put(file, name);
+    await this.put(lease, file, name);
     return name;
   }
   /** Runs ffmpeg and returns its exit code with the log text. Throws only if the engine itself is gone. */
@@ -246,7 +261,7 @@ export class VideoEngine {
     if (!this.ff) throw new VideoError("engine_load", "The video engine is not running.");
     this.log = []; this.onLogLine = onLine ?? null;
     try { const code = await this.execOn(this.ff, args); return { code, log: this.log.join("\n") }; }
-    finally { this.onLogLine = null; }
+    finally { if (this.owner === lease) this.onLogLine = null; }
   }
   async writeBytes(lease: Lease, name: string, data: Uint8Array) { this.guard(lease); const ff = this.ff; if (!ff) throw new VideoError("engine_load", "The video engine is not running."); try { await this.call(ff, () => ff.writeFile(name, data)); } catch (e) { throw explainFailure("", e); } }
   async readBytes(lease: Lease, name: string): Promise<Uint8Array> { this.guard(lease); const ff = this.ff; if (!ff) throw new VideoError("engine_load", "The video engine is not running."); return (await this.call(ff, () => ff.readFile(name))) as Uint8Array; }
@@ -289,7 +304,7 @@ export class VideoEngine {
     const release = this.acquire("export");   // after every check that needs no engine, so a refusal never touches it
     let unwatch = () => {};
     try { unwatch = this.watch(release, opts.signal); return await this.runExport(release, file, info, srcHeight, settings, opts, segs, total, t0); }
-    catch (e) { if (opts.signal?.aborted && !(e instanceof VideoError && e.code === "cancelled")) throw new VideoError("cancelled", "Cancelled."); throw e; }
+    catch (e) { if (this.wasCancelled(release, opts.signal) && !(e instanceof VideoError && e.code === "cancelled")) throw new VideoError("cancelled", "Cancelled."); throw e; }
     finally { unwatch(); release(); }
   }
 
@@ -297,8 +312,8 @@ export class VideoEngine {
     await this.load(opts.onDownload, lease);
     const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
     const inName = `input.${ext}`;
-    await this.put(file, inName);
-    const ff = this.ff!;
+    await this.put(lease, file, inName);
+    const ff = this.instanceFor(lease);
     const temp: string[] = [];
     const hasAudio = info.hasAudio && !settings.removeAudio;
     const preset = QUALITY[settings.quality];
@@ -349,12 +364,12 @@ export class VideoEngine {
       opts.onProgress?.(1);
       return { blob, ext: "mp4", mime: "video/mp4", ms: Math.round(performance.now() - t0), mode: wantsCopy ? "copy" : "reencode", durationExpected: total };
     } catch (e) {
-      if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled.");
+      if (this.wasCancelled(lease, opts.signal)) throw new VideoError("cancelled", "Cancelled.");
       if (e instanceof VideoError) throw e;
       throw explainFailure(this.log.join("\n"), e);
     } finally {
-      this.onLogLine = null;
-      if (this.ff) { for (const t of temp) { try { await this.ff.deleteFile(t); } catch { /* ignore */ } } }
+      if (this.owner === lease) this.onLogLine = null;      // never clear a NEWER operation's log callback
+      if (this.ff === ff) { for (const t of temp) { try { await ff.deleteFile(t); } catch { /* ignore */ } } }   // only our own instance, never a newer operation's files
     }
   }
 
@@ -367,16 +382,16 @@ export class VideoEngine {
       unwatch = this.watch(release, opts.signal);
       await this.load(opts.onDownload, release);
       const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
-      await this.put(file, `input.${ext}`);
+      await this.put(release, file, `input.${ext}`);
       this.log = [];
       const t = Math.min(Math.max(0, time), Math.max(0, info.duration - 0.05));
-      const ff = this.ff!;
+      const ff = this.instanceFor(release);
       const code = await this.execOn(ff, ["-hide_banner", "-ss", fmt(t), "-i", `input.${ext}`, "-frames:v", "1", "-q:v", "2", "thumb.jpg"]);
       if (code !== 0) throw explainFailure(this.log.join("\n"));
       const data = (await this.call(ff, () => ff.readFile("thumb.jpg"))) as Uint8Array;
       try { await ff.deleteFile("thumb.jpg"); } catch { /* ignore */ }
       return new Blob([data.slice().buffer], { type: "image/jpeg" });
-    } catch (e) { if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled."); throw e; }
+    } catch (e) { if (this.wasCancelled(release, opts.signal)) throw new VideoError("cancelled", "Cancelled."); throw e; }
     finally { unwatch(); release(); }
   }
 }
