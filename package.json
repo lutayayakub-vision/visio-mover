@@ -22,6 +22,7 @@
     "test:vc-lease": "node tests/video-cleanup-lease.test.mjs",
     "test:vc-limits": "node tests/video-cleanup-limits.test.mjs",
     "test:vc-safety-net": "tsx tests/safety-net.test.ts",
+    "test:vc-boundary": "tsx tests/clearance-boundary.test.ts",
     "test:vc-groundtruth": "node tests/video-cleanup-groundtruth.test.mjs",
     "test:vc-clearance": "tsx tests/containment-report.test.ts && node tests/video-cleanup-clearance.test.mjs",
     "test:vc-contain": "tsx tests/containment.test.ts && node tests/video-cleanup-containment.test.mjs",
