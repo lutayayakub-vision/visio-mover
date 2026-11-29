@@ -143,12 +143,14 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
     const eng = engine.current!;
     try {
       const valid = validateSegments(segs, duration);
-      if (!eng.ready) { setPhase("engine"); setEngineProgress(0); await eng.load(setEngineProgress); }
+      // the engine is started INSIDE probe/export, under that operation's own lease (never lease-less), so Cancel and unmount reach a load that is still downloading
+      if (eng.ready) setPhase("working"); else { setPhase("engine"); setEngineProgress(0); }
+      const onDownload = (f: number) => { setEngineProgress(f); if (f >= 1) setPhase("working"); };
+      let i = info;
+      if (!i) { i = await eng.probe(source.file, { onDownload, signal: c.signal }); setInfo(i); }
       if (c.signal.aborted) throw new VideoError("cancelled", "Cancelled.");
       setPhase("working");
-      let i = info;
-      if (!i) { i = await eng.probe(source.file); setInfo(i); }
-      const r = await eng.export(source.file, i, i.height, { ...st, segments: valid }, { onProgress: setProgress, signal: c.signal });
+      const r = await eng.export(source.file, i, i.height, { ...st, segments: valid }, { onProgress: setProgress, signal: c.signal, onDownload });
       setResult({ r, key, url: URL.createObjectURL(r.blob) });
     } catch (e) {
       if (e instanceof VideoError && e.code === "cancelled") toast("info", "Processing cancelled.");
@@ -180,19 +182,26 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
     opRef.current = "capture"; setCapturing(true);
     v.pause(); setThumbBusy(true); setThumbSaved(null);
     const t = v.currentTime;
+    const c = new AbortController(); ctl.current = c;      // Cancel works during capture: it stops this operation's own engine instance (see VideoEngine.frameToJpeg)
     try {
       let blob: Blob;
       try { blob = await captureFrame(v, t, "image/jpeg", 0.92); }
       catch {
-        // the browser can't decode this frame: fall back to ffmpeg
+        // the browser can't decode this frame: fall back to ffmpeg (started inside probe/frameToJpeg under their own lease)
+        if (c.signal.aborted) throw new VideoError("cancelled", "Cancelled.");
         const eng = engine.current!;
-        if (!eng.ready) { setPhase("engine"); await eng.load(setEngineProgress); setPhase("idle"); }
-        let i = info; if (!i) { i = await eng.probe(source.file); setInfo(i); }
-        blob = await eng.frameToJpeg(source.file, i, t);
+        if (!eng.ready) { setPhase("engine"); setEngineProgress(0); }
+        const onDownload = (f: number) => { setEngineProgress(f); if (f >= 1) setPhase("idle"); };
+        let i = info; if (!i) { i = await eng.probe(source.file, { onDownload, signal: c.signal }); setInfo(i); }
+        blob = await eng.frameToJpeg(source.file, i, t, { onDownload, signal: c.signal });
       }
+      if (c.signal.aborted) throw new VideoError("cancelled", "Cancelled.");
       setThumb({ blob, url: URL.createObjectURL(blob), time: t });
-    } catch (e) { toast("error", e instanceof VideoError && e.code === "engine_busy" ? BUSY_MSG : e instanceof Error ? e.message : "Couldn't capture that frame."); setPhase("idle"); }
-    finally { setThumbBusy(false); setCapturing(false); opRef.current = null; }
+    } catch (e) {
+      if (e instanceof VideoError && e.code === "cancelled") toast("info", "Frame capture cancelled.");
+      else toast("error", e instanceof VideoError && e.code === "engine_busy" ? BUSY_MSG : e instanceof Error ? e.message : "Couldn't capture that frame.");
+    }
+    finally { setPhase("idle"); setThumbBusy(false); setCapturing(false); ctl.current = null; opRef.current = null; }
   };
   const thumbName = () => editedName(baseName, "jpg", `thumb-${Math.round((thumb?.time ?? 0) * 10) / 10}s`);
   const saveThumb = async () => {
@@ -300,7 +309,7 @@ export default function VideoEditor({ source, active, onReplace }: { source: Sou
           {!busy && <button className="btn btn-primary btn-md st-wide" onClick={process} disabled={!canGo} aria-busy={capturing} data-testid="process"><span>{capturing ? "Capturing frame…" : result && !stale ? "Export again" : "Export video"}</span></button>}
           {phase === "engine" && <ProgressBar value={engineProgress} label="Downloading the video engine (one time, about 31 MB)" />}
           {phase === "working" && <ProgressBar value={progress} label="Processing video" />}
-          {busy && <button className="btn btn-ghost btn-sm" onClick={cancel}><span>Cancel</span></button>}
+          {(busy || capturing) && <button className="btn btn-ghost btn-sm" onClick={cancel} data-testid="cancel"><span>{capturing ? "Cancel capture" : "Cancel"}</span></button>}
           {procError && <p className="st-err" role="alert">{procError}</p>}
 
           {result && (

@@ -225,18 +225,18 @@ console.log("\nH. loading and termination: no late initialisation, no leaked ins
   for (const delay of [0, 20, 150, 600, 1500]) {
     await mk("eH");
     const r = await page.evaluate(async (delay) => {
-      const E = window.eH, p = E.load().then(() => "loaded", (e) => e.code); await window.T.sleep(delay); await E.terminate();
-      const res = await p; await window.T.sleep(300); return { res, ready: E.ready, busy: E.busy };
+      const E = window.eH, L = E.acquire("race"), p = E.load(undefined, L).then(() => "loaded", (e) => e.code); await window.T.sleep(delay); await E.terminate(L);
+      const res = await p; L(); await window.T.sleep(300); return { res, ready: E.ready, busy: E.busy };
     }, delay);
     await settle(300);
     ok(`load() then terminate() after ${delay} ms: the load is abandoned (cancelled) or had finished first, and nothing is left running (ready false, no ffmpeg thread)`, (r.res === "cancelled" || r.res === "loaded") && !r.ready && workers() - w0 === 0, `${JSON.stringify(r)} threads ${workers() - w0}`);
   }
   await mk("eH2");
-  const r2 = await page.evaluate(async () => { const E = window.eH2, p = E.load(); const idle = E.teardownIfIdle(); await p; const ready1 = E.ready; const idle2 = E.teardownIfIdle(); return { idle, ready1, idle2, ready2: E.ready }; });
+  const r2 = await page.evaluate(async () => { const E = window.eH2, L0 = E.acquire("race"), p = E.load(undefined, L0); L0(); const idle = E.teardownIfIdle(); await p; const ready1 = E.ready; const idle2 = E.teardownIfIdle(); return { idle, ready1, idle2, ready2: E.ready }; });
   ok("teardownIfIdle never kills an engine that is still starting; once idle it shuts it down", r2.idle === false && r2.ready1 === true && r2.idle2 === true && r2.ready2 === false, JSON.stringify(r2));
-  const r3 = await page.evaluate(async () => { const E = window.eH2; await E.terminate(); await E.load(); const r = E.ready; const info = await E.probe(window.T.f); await E.terminate(); return { r, w: info.width, ready: E.ready }; });
+  const r3 = await page.evaluate(async () => { const E = window.eH2; E.teardownIfIdle(); const L = E.acquire("again"); await E.load(undefined, L); const r = E.ready; L(); const info = await E.probe(window.T.f); E.teardownIfIdle(); return { r, w: info.width, ready: E.ready }; });
   ok("after a terminated load the engine can be loaded and used again normally", r3.r && r3.w === 640 && !r3.ready, JSON.stringify(r3));
-  const tl = await page.evaluate(async () => { const E = window.T.mk("eH3"), rel = E.acquire("holder"); const p = E.load(undefined, rel); await window.T.sleep(100); const idle = E.teardownIfIdle(); await p; const ready = E.ready; rel(); await E.terminate(); return { idle, ready }; });
+  const tl = await page.evaluate(async () => { const E = window.T.mk("eH3"), rel = E.acquire("holder"); const p = E.load(undefined, rel); await window.T.sleep(100); const idle = E.teardownIfIdle(); await p; const ready = E.ready; rel(); E.teardownIfIdle(); return { idle, ready }; });
   ok("teardownIfIdle never touches an engine whose owner is still working", tl.idle === false && tl.ready === true, JSON.stringify(tl));
   await page.evaluate(() => Promise.all([window.eH?.dispose(), window.eH2?.dispose(), window.eH3?.dispose()])); await settle(); ok("no ffmpeg thread left after all load races", workers() - w0 === 0, `${workers() - w0}`); }
 

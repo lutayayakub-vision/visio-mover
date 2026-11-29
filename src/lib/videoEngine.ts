@@ -73,9 +73,18 @@ export function validateSegments(segs: Segment[], duration: number): Segment[] {
   return out;
 }
 
-/** Plain-language message for a failed ffmpeg run. */
+/** The text of whatever was thrown. ffmpeg.wasm rejects with a plain STRING for a wasm trap ("RuntimeError: memory access out of bounds"), not an Error. */
+function thrownText(e: unknown): string { return typeof e === "string" ? e : e instanceof Error ? e.message : ""; }
+/** A failure of the ffmpeg worker itself (a wasm trap, an allocation failure, a dead worker) as opposed to an ordinary error such as a missing file or a bad argument. */
+const FATAL_WORKER = /memory access out of bounds|RuntimeError|unreachable|Aborted|out of memory|Cannot allocate|allocation failed|call stack|RangeError|worker|terminated/i;
+export function isFatalWorkerError(e: unknown): boolean { return !(e instanceof VideoError) && FATAL_WORKER.test(thrownText(e)); }
+
+/** Plain-language message for a failed ffmpeg run. The raw error is kept as `cause`. */
 export function explainFailure(log: string, thrown?: unknown): VideoError {
-  const t = `${log}\n${thrown instanceof Error ? thrown.message : ""}`;
+  const e = explainFailureCore(log, thrown); if (thrown !== undefined) (e as { cause?: unknown }).cause = thrown; return e;
+}
+function explainFailureCore(log: string, thrown?: unknown): VideoError {
+  const t = `${log}\n${thrownText(thrown)}`;
   if (/moov atom not found|Invalid data found|could not find codec parameters|End of file/i.test(t)) return new VideoError("corrupt", "This video looks damaged or incomplete, so it can't be processed.");
   if (/Unknown decoder|Decoder .* not found|Unsupported codec|Unsupported pixel|not implemented|Could not find tag/i.test(t)) return new VideoError("unsupported", "This video uses a format the editor can't process (try MP4/H.264, MOV or WEBM).");
   // checked last: ffmpeg prints "Aborted()" after ANY fatal error, so only treat it as memory when nothing more specific matched
@@ -99,6 +108,7 @@ export class VideoEngine {
   // terminate the whole instance. So at most one operation may use the engine at a time; a second one is refused at once (never queued, so nothing can deadlock).
   private owner: Lease | null = null;
   private ownerOp: string | null = null;
+  private evicted = new WeakSet<Lease>();   // leases whose owner was removed by dispose(): their holders get "cancelled", not a confusing "busy"
   private gen = 0;                    // bumped by terminate(): a load() that finishes later must not install its instance
   private pending: FFmpeg | null = null;   // instance being loaded (so terminate() can stop it before it is ready)
 
@@ -118,11 +128,40 @@ export class VideoEngine {
     this.owner = release; this.ownerOp = op;
     return release;
   }
-  /** Who may touch the engine. A foreign lease (or none) while somebody owns it → engine_busy, engine untouched. Idle-capable calls (load, terminate) are allowed while nobody owns it;
-   *  everything that reads or writes ffmpeg state needs the CURRENT lease, so a stale one is refused too. */
-  private guard(lease: Lease | undefined, idleOk: boolean) {
-    if (this.owner && lease !== this.owner) throw new VideoError("engine_busy", `The video engine is busy (${this.ownerOp}). Wait for it to finish or cancel it, then try again.`);
-    if (!this.owner && !idleOk) throw new VideoError("failed", "The video engine can only be used by an operation that holds it (acquire first).");
+  /** Who may touch the engine. EVERY call that reads or changes ffmpeg state (load, terminate, exec, files) needs the CURRENT lease: a foreign or missing lease while somebody owns the engine → engine_busy,
+   *  a lease removed by dispose() → cancelled, a stale lease or none while idle → failed. The engine is untouched in every refusal. The only calls that need no lease are the engine's own lifecycle
+   *  capabilities, which are explicit: teardownIfIdle() (refuses unless idle) and dispose() (the host going away). */
+  private guard(lease: Lease | undefined) {
+    if (lease && lease !== this.owner && this.evicted.has(lease)) throw new VideoError("cancelled", "The video engine was shut down.");
+    if (this.owner) { if (lease !== this.owner) throw new VideoError("engine_busy", `The video engine is busy (${this.ownerOp}). Wait for it to finish or cancel it, then try again.`); return; }
+    throw new VideoError("failed", "The video engine can only be used by an operation that holds it (acquire first).");
+  }
+  /** Fatal worker failure: drop THIS instance (and only this one) so it can never be reused. `ff` is the instance the failing call ran on; if the engine has since been torn down or replaced
+   *  (by a cancel, a dispose or a newer operation), the engine's current instance is not ours to touch. The lease is NOT released here: its owner's finally does that. */
+  private discard(ff: FFmpeg): boolean {
+    if (this.ff !== ff) return false;
+    this.gen++; this.ff = null; this.inputName = null; this.inputFile = null;
+    try { ff.terminate(); } catch { /* already dead */ }
+    return true;
+  }
+  /** One ffmpeg call. A fatal worker failure discards the instance; the caller still gets an error to report. */
+  private async call<T>(ff: FFmpeg, fn: () => Promise<T>): Promise<T> {
+    try { return await fn(); }
+    catch (e) { if (isFatalWorkerError(e)) this.discard(ff); throw e; }
+  }
+  /** exec on a given instance. ANY rejection of exec is a worker failure (an ordinary ffmpeg error is a non-zero exit code, not a rejection). If this instance is still the engine's, it is discarded and the
+   *  failure is reported in plain words with the raw error as `cause`; if it is not (we were cancelled/disposed), the raw error is rethrown for the caller's cancellation handling. */
+  private async execOn(ff: FFmpeg, args: string[]): Promise<number> {
+    try { return await ff.exec(args); }
+    catch (e) { if (this.discard(ff)) throw explainFailure(this.log.join("\n"), e); throw e; }
+  }
+  /** Cancels the operation that holds `lease` when `signal` aborts: stops the engine (the only way to interrupt ffmpeg). A late abort, after the lease is gone, is refused by terminate() and ignored. */
+  private watch(lease: Lease, signal?: AbortSignal): () => void {
+    if (signal?.aborted) throw new VideoError("cancelled", "Cancelled.");
+    if (!signal) return () => {};
+    const abort = () => { this.terminate(lease).catch(() => { /* already finished: a later owner must not be cancelled by a late abort */ }); };
+    signal.addEventListener("abort", abort, { once: true });
+    return () => signal.removeEventListener("abort", abort);
   }
   /** Shuts the engine down only when nobody owns it and it is not starting up (an early refusal must free an instance left by an earlier operation, never one in use). */
   teardownIfIdle(): boolean {
@@ -132,8 +171,8 @@ export class VideoEngine {
   }
 
   /** Downloads and starts the engine (about 31 MB, cached by the browser after the first time). */
-  async load(onDownload?: Progress, lease?: Lease): Promise<void> {
-    this.guard(lease, true);
+  async load(onDownload: Progress | undefined, lease: Lease): Promise<void> {
+    this.guard(lease);
     if (this.ready) return;
     if (!this.loading) {
       const g = this.gen;
@@ -166,31 +205,35 @@ export class VideoEngine {
     const ff = this.ff!;
     if (this.inputName === name && this.inputFile === file) return;
     if (this.inputName) { try { await ff.deleteFile(this.inputName); } catch { /* already gone */ } }
-    try { await ff.writeFile(name, new Uint8Array(await file.arrayBuffer())); }
+    try { await this.call(ff, async () => ff.writeFile(name, new Uint8Array(await file.arrayBuffer()))); }
     catch (e) { throw explainFailure("", e); }
     this.inputName = name; this.inputFile = file;
   }
 
   /** Reads duration, size and codecs using ffmpeg itself (works even for formats the browser can't play). */
-  async probe(file: File): Promise<VideoInfo> {
+  async probe(file: File, opts: { onDownload?: Progress; signal?: AbortSignal } = {}): Promise<VideoInfo> {
+    if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled.");
     const release = this.acquire("probe");
+    let unwatch = () => {};
     try {
-      await this.load(undefined, release);
+      unwatch = this.watch(release, opts.signal);
+      await this.load(opts.onDownload, release);
       const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "");
       const name = `input.${ext || "mp4"}`;
       await this.put(file, name);
       this.log = [];
-      try { await this.ff!.exec(["-hide_banner", "-i", name]); } catch { /* ffmpeg exits non-zero without an output file; the banner is what we need */ }
+      try { await this.execOn(this.ff!, ["-hide_banner", "-i", name]); } catch (e) { if (e instanceof VideoError) throw e; /* a non-zero exit without an output file is normal; the banner is what we need */ }
       const info = parseFfmpegInfo(this.log.join("\n"));
       if (!info) throw explainFailure(this.log.join("\n"));
       return info;
-    } finally { release(); }
+    } catch (e) { if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled."); throw e; }
+    finally { unwatch(); release(); }
   }
 
   // ── low-level access for the video-cleanup pipeline (additive; the editor does not use these) ──
   /** Copies the user's file into the engine's memory filesystem (read only; the File itself is never modified). */
   async useInput(lease: Lease, file: File): Promise<string> {
-    this.guard(lease, false);
+    this.guard(lease);
     await this.load(undefined, lease);
     const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
     const name = `input.${ext}`;
@@ -199,19 +242,19 @@ export class VideoEngine {
   }
   /** Runs ffmpeg and returns its exit code with the log text. Throws only if the engine itself is gone. */
   async exec(lease: Lease, args: string[], onLine?: (line: string) => void): Promise<{ code: number; log: string }> {
-    this.guard(lease, false);
+    this.guard(lease);
     if (!this.ff) throw new VideoError("engine_load", "The video engine is not running.");
     this.log = []; this.onLogLine = onLine ?? null;
-    try { const code = await this.ff.exec(args); return { code, log: this.log.join("\n") }; }
+    try { const code = await this.execOn(this.ff, args); return { code, log: this.log.join("\n") }; }
     finally { this.onLogLine = null; }
   }
-  async writeBytes(lease: Lease, name: string, data: Uint8Array) { this.guard(lease, false); if (!this.ff) throw new VideoError("engine_load", "The video engine is not running."); try { await this.ff.writeFile(name, data); } catch (e) { throw explainFailure("", e); } }
-  async readBytes(lease: Lease, name: string): Promise<Uint8Array> { this.guard(lease, false); if (!this.ff) throw new VideoError("engine_load", "The video engine is not running."); return (await this.ff.readFile(name)) as Uint8Array; }
-  async removeFile(lease: Lease, name: string) { this.guard(lease, false); try { await this.ff?.deleteFile(name); } catch { /* already gone */ } }
+  async writeBytes(lease: Lease, name: string, data: Uint8Array) { this.guard(lease); const ff = this.ff; if (!ff) throw new VideoError("engine_load", "The video engine is not running."); try { await this.call(ff, () => ff.writeFile(name, data)); } catch (e) { throw explainFailure("", e); } }
+  async readBytes(lease: Lease, name: string): Promise<Uint8Array> { this.guard(lease); const ff = this.ff; if (!ff) throw new VideoError("engine_load", "The video engine is not running."); return (await this.call(ff, () => ff.readFile(name))) as Uint8Array; }
+  async removeFile(lease: Lease, name: string) { this.guard(lease); try { await this.ff?.deleteFile(name); } catch { /* already gone */ } }
 
-  /** Stops the engine. While an operation owns it only that owner (passing its lease) may do this, which is how the owner is cancelled promptly; anyone else gets engine_busy and changes nothing. */
-  async terminate(lease?: Lease) {
-    this.guard(lease, true);
+  /** Stops the engine. Only the CURRENT owner (passing its lease) may do this, which is how the owner is cancelled promptly; anyone else (no lease, a foreign or a stale one) is refused and changes nothing. */
+  async terminate(lease: Lease) {
+    this.guard(lease);
     this.forceTerminate();
   }
   /** Unconditional shutdown, for the engine's own cleanup paths (teardownIfIdle after its own check, dispose). Never exposed as a way for a caller to evict an owner. */
@@ -222,10 +265,21 @@ export class VideoEngine {
     this.ff = null; this.inputName = null; this.inputFile = null; this.loading = null;
   }
 
-  /** The editor is going away: shut down and drop any ownership, so a stale release can never leave the engine permanently busy. */
-  async dispose() { this.forceTerminate(); this.owner = null; this.ownerOp = null; }
+  /** The HOST (the editor that created this engine) is going away. Without an argument this is the host's unconditional capability: it stops the engine, removes whoever owns it (their lease becomes
+   *  "cancelled" and can do nothing) and frees ownership, so a stale release can never leave the engine permanently busy. A load that is started AFTERWARDS needs a lease from a new acquire(), so a late
+   *  caller cannot bring a disposed engine back; a new editor session simply acquires and loads a fresh one.
+   *  With a lease it means "dispose only if I still own it": a foreign lease is refused (engine_busy), a stale one is ignored, so a leftover handle can never take down a newer operation. */
+  async dispose(lease?: Lease) {
+    if (lease !== undefined) {
+      if (this.owner && lease !== this.owner) throw new VideoError("engine_busy", `The video engine is busy (${this.ownerOp}). Wait for it to finish or cancel it, then try again.`);
+      if (!this.owner) return;
+    }
+    this.forceTerminate();
+    if (this.owner) this.evicted.add(this.owner);
+    this.owner = null; this.ownerOp = null;
+  }
 
-  async export(file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal } = {}): Promise<VideoExportResult> {
+  async export(file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal; onDownload?: Progress } = {}): Promise<VideoExportResult> {
     const t0 = performance.now();
     const prof = videoProfile();
     if (file.size > prof.maxFileBytes) throw new VideoError("too_large", `This video is ${(file.size / MB).toFixed(1)} MB. ${prof.mobile ? "On a phone" : "In the browser"} the limit for editing is ${prof.maxFileBytes / MB} MB.`);
@@ -233,12 +287,14 @@ export class VideoEngine {
     const total = segs.reduce((n, s) => n + (s.end - s.start), 0);
     if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled.");
     const release = this.acquire("export");   // after every check that needs no engine, so a refusal never touches it
-    try { return await this.runExport(release, file, info, srcHeight, settings, opts, segs, total, t0); }
-    finally { release(); }
+    let unwatch = () => {};
+    try { unwatch = this.watch(release, opts.signal); return await this.runExport(release, file, info, srcHeight, settings, opts, segs, total, t0); }
+    catch (e) { if (opts.signal?.aborted && !(e instanceof VideoError && e.code === "cancelled")) throw new VideoError("cancelled", "Cancelled."); throw e; }
+    finally { unwatch(); release(); }
   }
 
-  private async runExport(lease: Lease, file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal }, segs: Segment[], total: number, t0: number): Promise<VideoExportResult> {
-    await this.load(undefined, lease);
+  private async runExport(lease: Lease, file: File, info: VideoInfo, srcHeight: number, settings: VideoSettings, opts: { onProgress?: Progress; signal?: AbortSignal; onDownload?: Progress }, segs: Segment[], total: number, t0: number): Promise<VideoExportResult> {
+    await this.load(opts.onDownload, lease);
     const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
     const inName = `input.${ext}`;
     await this.put(file, inName);
@@ -250,8 +306,6 @@ export class VideoEngine {
     const scale = settings.maxHeight > 0 && srcHeight > settings.maxHeight ? settings.maxHeight : 0;
     const wantsCopy = settings.trimMode === "fast" && segs.length === 1 && !scale && settings.quality === "high" && settings.crf === undefined
       && (info.vcodec === "h264" || info.vcodec === "hevc") && (!info.acodec || info.acodec === "aac" || info.acodec === "mp3");
-    const abort = () => { this.terminate(lease).catch(() => { /* the export already ended and another operation owns the engine: it must not be cancelled by a late abort */ }); };
-    opts.signal?.addEventListener("abort", abort, { once: true });
 
     let done = 0;
     this.onLogLine = (line) => {
@@ -260,7 +314,7 @@ export class VideoEngine {
     };
     this.log = [];
     const run = async (args: string[]) => {
-      const code = await ff.exec(args);
+      const code = await this.execOn(ff, args);
       if (code !== 0) throw explainFailure(this.log.join("\n"));
     };
 
@@ -283,13 +337,13 @@ export class VideoEngine {
           done += s.end - s.start;
         }
         if (!target) {
-          await ff.writeFile("list.txt", segs.map((_, i) => `file 'seg${i}.mp4'`).join("\n"));
+          await this.call(ff, () => ff.writeFile("list.txt", segs.map((_, i) => `file 'seg${i}.mp4'`).join("\n")));
           temp.push("list.txt");
           await run(["-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "-movflags", "+faststart", "out.mp4"]);
           temp.push("out.mp4");
         }
       }
-      const data = (await ff.readFile("out.mp4")) as Uint8Array;
+      const data = (await this.call(ff, () => ff.readFile("out.mp4"))) as Uint8Array;
       if (!data || data.byteLength < 1024) throw new VideoError("failed", "The exported video was empty. Please try again with different settings.");
       const blob = new Blob([data.slice().buffer], { type: "video/mp4" });
       opts.onProgress?.(1);
@@ -299,27 +353,31 @@ export class VideoEngine {
       if (e instanceof VideoError) throw e;
       throw explainFailure(this.log.join("\n"), e);
     } finally {
-      opts.signal?.removeEventListener("abort", abort);
       this.onLogLine = null;
       if (this.ff) { for (const t of temp) { try { await this.ff.deleteFile(t); } catch { /* ignore */ } } }
     }
   }
 
-  /** Single frame via ffmpeg (fallback for videos the browser itself cannot decode). */
-  async frameToJpeg(file: File, info: VideoInfo, time: number): Promise<Blob> {
+  /** Single frame via ffmpeg (fallback for videos the browser itself cannot decode). Cancellable: aborting stops the engine (only this operation's own instance) and rejects with "cancelled". */
+  async frameToJpeg(file: File, info: VideoInfo, time: number, opts: { onDownload?: Progress; signal?: AbortSignal } = {}): Promise<Blob> {
+    if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled.");
     const release = this.acquire("frame capture");
+    let unwatch = () => {};
     try {
-      await this.load(undefined, release);
+      unwatch = this.watch(release, opts.signal);
+      await this.load(opts.onDownload, release);
       const ext = (file.name.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
       await this.put(file, `input.${ext}`);
       this.log = [];
       const t = Math.min(Math.max(0, time), Math.max(0, info.duration - 0.05));
-      const code = await this.ff!.exec(["-hide_banner", "-ss", fmt(t), "-i", `input.${ext}`, "-frames:v", "1", "-q:v", "2", "thumb.jpg"]);
+      const ff = this.ff!;
+      const code = await this.execOn(ff, ["-hide_banner", "-ss", fmt(t), "-i", `input.${ext}`, "-frames:v", "1", "-q:v", "2", "thumb.jpg"]);
       if (code !== 0) throw explainFailure(this.log.join("\n"));
-      const data = (await this.ff!.readFile("thumb.jpg")) as Uint8Array;
-      try { await this.ff!.deleteFile("thumb.jpg"); } catch { /* ignore */ }
+      const data = (await this.call(ff, () => ff.readFile("thumb.jpg"))) as Uint8Array;
+      try { await ff.deleteFile("thumb.jpg"); } catch { /* ignore */ }
       return new Blob([data.slice().buffer], { type: "image/jpeg" });
-    } finally { release(); }
+    } catch (e) { if (opts.signal?.aborted) throw new VideoError("cancelled", "Cancelled."); throw e; }
+    finally { unwatch(); release(); }
   }
 }
 

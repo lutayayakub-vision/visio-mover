@@ -461,7 +461,7 @@ export async function cleanupVideo(engine: VideoEngine, file: File, info: VideoI
     try {
       pool.terminateAll();                       // every worker is gone on success, failure and cancel alike
       if (!signal?.aborted) { for (const t of temp) { try { await engine.removeFile(release, t); } catch { /* the engine was force-disposed (editor closed): nothing left to clean */ } } }
-      await engine.terminate(release);           // a fresh ffmpeg instance per job: wasm memory only grows, so a long-lived one would eventually fail later jobs
+      await engine.terminate(release).catch(() => { /* no longer the owner (the editor was disposed and a newer operation took over): there is nothing of ours to stop, and this must not replace the job's own result or error */ });   // a fresh ffmpeg instance per job: wasm memory only grows, so a long-lived one would eventually fail later jobs
     } finally { release(); }                     // exactly once, whatever happened above
   }
 }
