@@ -5,7 +5,12 @@
 //   * INTEGRATION: the real pipeline runs in headless Chrome (real ffmpeg.wasm, real workers). Nothing is mocked.
 //   * GROUND TRUTH: the expected rooms and shortfalls are computed in THIS file from the generator's per-frame true bounding boxes (*_meta.json), not from the tracker and not from any code under test.
 //     (The generator and this oracle were written by the same author, so they share that author's understanding of "room"; the check is independent of the implementation, not of its author.)
-//   node tests/video-cleanup-groundtruth.test.mjs      (~8 min)
+//   Each check below is labelled with what it shares with the implementation:
+//     [INDEPENDENT]        computed only from the generator's true boxes and the user's rule (5 px); no constant or formula of the implementation is used.
+//     [SHARED ASSUMPTION]  uses a design constant of the implementation (named in the label); it pins the design, it does not independently justify it.
+//     [CLOSED LOOP]        feeds the implementation's own output back into the implementation (the independent part is the room measured on the result).
+//   Integer-pixel fixtures only: sub-pixel boundaries are covered by tests/clearance-boundary.test.ts (SYNTHETIC UNIT, arithmetic oracle).
+//   node tests/video-cleanup-groundtruth.test.mjs      (~10 min)
 import { mkdirSync, existsSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { startVite, launch } from "./lib.mjs";
@@ -13,7 +18,7 @@ import { startVite, launch } from "./lib.mjs";
 const ROOT = new URL("..", import.meta.url).pathname, FX2 = ROOT + "tests/out/vc-clearance/";
 const REG = { x: 200, y: 40, w: 260, h: 280 }, REQUIRED = 5;          // the working area (all four sides inside the video) and the required room: mask margin 4 + 1 safety pixel
 const SIDES = ["left", "top", "right", "bottom"], CORNERS = ["tl", "tr", "bl", "br"];
-const EDGE_D = [2, 4, 6], CORNER_DD = [[4, 4], [4, 6], [6, 4]];
+const EDGE_D = [2, 4, 5, 6], CORNER_DD = [[4, 4], [4, 6], [6, 4], [5, 5], [6, 6]];   // 5 = exactly the required room; 6 = one pixel more
 const names = [...SIDES.flatMap((s) => EDGE_D.map((d) => `edge_${s}_${d}`)), ...CORNERS.flatMap((c) => CORNER_DD.map(([a, b]) => `corner_${c}_${a}_${b}`))];
 mkdirSync(FX2, { recursive: true });
 if (names.some((n) => !existsSync(FX2 + n + ".mp4") || !existsSync(FX2 + n + "_meta.json") || !existsSync(FX2 + n + "_k30.u8"))) {
@@ -22,7 +27,8 @@ if (names.some((n) => !existsSync(FX2 + n + ".mp4") || !existsSync(FX2 + n + "_m
 }
 
 // ── the oracle: true room per side, from the generator's true boxes only ──
-const roomOf = (box) => ({ left: box[0] - REG.x, top: box[1] - REG.y, right: REG.x + REG.w - 1 - box[2], bottom: REG.y + REG.h - 1 - box[3] });
+const roomOf = (box, reg = REG) => ({ left: box[0] - reg.x, top: box[1] - reg.y, right: reg.x + reg.w - 1 - box[2], bottom: reg.y + reg.h - 1 - box[3] });
+const minRoom = (name, reg) => { const meta = JSON.parse(readFileSync(FX2 + name + "_meta.json", "utf8")), m = { left: Infinity, top: Infinity, right: Infinity, bottom: Infinity }; for (const b of meta.boxes) { const r = roomOf(b, reg); for (const k of SIDES) m[k] = Math.min(m[k], r[k]); } return m; };
 const truth = (name) => {
   const meta = JSON.parse(readFileSync(FX2 + name + "_meta.json", "utf8")), min = { left: Infinity, top: Infinity, right: Infinity, bottom: Infinity };
   for (const b of meta.boxes) { const r = roomOf(b); for (const k of SIDES) min[k] = Math.min(min[k], r[k]); }
@@ -67,12 +73,32 @@ console.log("\n2. [INTEGRATION] following the suggested larger working area is a
 for (const n of [...SIDES.map((s) => `edge_${s}_2`), ...CORNERS.map((c) => `corner_${c}_4_4`)]) {
   const r = refused[n], sug = r.details?.suggestedRegion;
   const via = sug ? await run(n, [0], sug) : { ok: false, code: "no_suggestion" };
-  ok(`${n}: a suggestion is offered, flagged as fitting, and cleaning with it succeeds (status ok)`, !!sug && r.details?.suggestionFits === true && via.ok && via.status === "ok", via.ok ? "" : `${via.code}: ${via.message?.slice(0, 160)}`);
+  ok(`${n}: [CLOSED LOOP] a suggestion is offered, flagged as fitting, and cleaning with it succeeds (status ok)`, !!sug && r.details?.suggestionFits === true && via.ok && via.status === "ok", via.ok ? "" : `${via.code}: ${via.message?.slice(0, 160)}`);
+  // Why the old check let "slack 4 → 0" survive: enlarging each short side by the conservative shortfall already gives ≥ 5 px of true room, so "the suggestion is accepted" cannot tell the headroom apart.
+  // These two checks measure the suggestion itself.
+  const tt = truth(n), room = sug ? minRoom(n, sug) : null, SLACK = 4;
+  ok(`${n}: [INDEPENDENT] inside the suggested working area the object keeps at least the required ${REQUIRED} px on every side (room measured from the generator's true boxes)`, !!room && SIDES.every((k) => room[k] >= REQUIRED), JSON.stringify(room));
+  ok(`${n}: [SHARED ASSUMPTION: suggestRegion's slack of ${SLACK} px] every too-close side gets headroom beyond the requirement (true room ≥ ${REQUIRED}+${SLACK}) and a side that was not short is not moved`,
+    !!room && tt.violated.every((k) => room[k] >= REQUIRED + SLACK) && sug.x === (tt.violated.includes("left") ? sug.x : REG.x) && (tt.violated.includes("left") || sug.x === REG.x) && (tt.violated.includes("top") || sug.y === REG.y)
+      && (tt.violated.includes("right") || sug.x + sug.w === REG.x + REG.w) && (tt.violated.includes("bottom") || sug.y + sug.h === REG.y + REG.h), JSON.stringify({ sug, room, violated: tt.violated }));
 }
 
 // ── 3. enough room is accepted ──
-console.log("\n3. [INTEGRATION vs GROUND TRUTH] true room 6 px (≥ the required 5): accepted on every side");
-for (const s of SIDES) { const n = `edge_${s}_6`, t = truth(n), r = await run(n); ok(`${n}: ground truth says no shortfall (${JSON.stringify(t.short)}); accepted, status ok`, t.violated.length === 0 && r.ok && r.status === "ok", r.ok ? "" : `${r.code}: ${r.message?.slice(0, 160)}`); }
+console.log("\n3. [INTEGRATION vs GROUND TRUTH] true room 6 px (≥ the required 5): accepted on every side and in every corner (6 px on both sides)");
+for (const s of SIDES) { const n = `edge_${s}_6`, t = truth(n), r = await run(n); ok(`${n}: [INDEPENDENT] ground truth says no shortfall (${JSON.stringify(t.short)}); accepted, status ok`, t.violated.length === 0 && r.ok && r.status === "ok", r.ok ? "" : `${r.code}: ${r.message?.slice(0, 160)}`); }
+for (const c of CORNERS) { const n = `corner_${c}_6_6`, t = truth(n), r = await run(n); ok(`${n}: [INDEPENDENT] 6 px of room on BOTH sides of the corner (ground truth: no shortfall ${JSON.stringify(t.short)}); accepted, status ok`, t.violated.length === 0 && r.ok && r.status === "ok", r.ok ? "" : `${r.code}: ${r.message?.slice(0, 160)}`); }
+
+console.log("\n3b. [INTEGRATION vs GROUND TRUTH] EXACT boundary: true room is exactly the required 5 px. With the user's keyframe on the closest frame (exact position) it MUST be accepted; with the tracker alone (an estimate) the product may accept or refuse conservatively, but must never show a pixel count");
+let trackerOnlyRefused = 0;
+for (const n of [...SIDES.map((s) => `edge_${s}_5`), ...CORNERS.map((c) => `corner_${c}_5_5`)]) {
+  const t = truth(n), r0 = await run(n), r30 = await run(n, [0, 30]);
+  ok(`${n}: [INDEPENDENT] ground truth: minimum room is exactly ${REQUIRED} on the named side(s) and no shortfall; accepted when the user marks the closest frame (keyframes 0 and 30)`, t.violated.length === 0 && SIDES.some((k) => t.min[k] === REQUIRED) && r30.ok && r30.status === "ok", r30.ok ? "" : `${r30.code}: ${r30.message?.slice(0, 160)}`);
+  // Tracker alone: its position is an ESTIMATE, so a true room of exactly 5.0 cannot be confirmed (an estimate of 4.97 is refused by the unchanged rule). That is the intended conservative behaviour, not a defect.
+  const refusedOk = !r0.ok && r0.code === "region_clipped" && Object.values(r0.details?.needs ?? { x: 1 }).every((v) => v === 0) && !/\d+ px (at|more)/.test(r0.message ?? "") && SIDES.every((k) => (r0.details?.worst?.[k] ?? 0) <= (t.min[k] === REQUIRED ? 1 : 0));
+  if (!r0.ok) trackerOnlyRefused++;
+  ok(`${n}: [INDEPENDENT] tracker alone at exactly ${REQUIRED} px: either accepted, or a conservative refusal that shows no pixel count and sizes at most 1 px on the exactly-5 side(s) only`, (r0.ok && r0.status === "ok") || refusedOk, r0.ok ? "accepted" : `refused: ${r0.code}, worst ${JSON.stringify(r0.details?.worst)}`);
+}
+console.log(`  (informational: ${trackerOnlyRefused} of 8 exact-5 fixtures were refused conservatively with the tracker alone)`);
 
 // ── 4. exact numbers from a user keyframe ──
 console.log("\n4. [INTEGRATION vs GROUND TRUTH] when the user marks the closest frame (frame 30) the shortfall IS exact: the displayed number equals the true shortfall at that frame, on each side/corner");
