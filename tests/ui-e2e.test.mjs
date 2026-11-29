@@ -285,9 +285,49 @@ ok("thumbnail extracted & downloaded as a valid JPG", !!fTh && (() => { const i 
   const fin = await page.evaluate(() => { const b = document.querySelector("[data-tool=video] [data-testid=process]"); HTMLCanvasElement.prototype.toBlob = window.__origToBlob; window.__mo.disconnect(); return { states: [...window.__rec.states], processing: window.__rec.processing, disabled: b.disabled, text: b.textContent, alerts: [...window.__rec.toasts, ...[...document.querySelectorAll("[role=alert]")].map((e) => e.textContent)], body: document.body.innerText }; });
   ok("frame-capture fallback: Export is disabled and says 'Capturing frame…' while the engine is in use", fin.states.some((x) => /^disabled\|Capturing frame…$/.test(x)), JSON.stringify(fin.states));
   ok("an Export click in the same tick as Capture is ignored: Export never started (no 'Processing video'), and the user sees no engine_busy / 'video engine is busy' error", clicked.exportWasEnabled && !fin.processing && !fin.alerts.some((a) => /busy/i.test(a)) && !/video engine is busy/i.test(fin.body), JSON.stringify({ ...clicked, processing: fin.processing, alerts: fin.alerts }));
-  const cleanFail = fin.alerts.some((x) => /Couldn't capture that frame|capture/i.test(x)) && !fin.alerts.some((x) => /busy/i.test(x));
-  ok(`the capture ended in a terminal state through the ffmpeg fallback: ${gotFrame ? "frame captured" : "clean error shown (pre-existing wasm crash on this clip)"}; it did not hang and did not report a busy engine`, !capErr && (gotFrame || cleanFail), JSON.stringify({ capErr, gotFrame, alerts: fin.alerts }));
+  // an ERROR toast (role=alert) that says the capture failed. The info toast "A frame capture is still running…" has role=status and its own wording, so it can no longer pass as a clean failure.
+  const errToast = fin.alerts.find((x) => /^alert: .*(ran out of memory|Couldn't capture that frame)/i.test(x));
+  const cleanFail = !!errToast && !fin.alerts.some((x) => /busy/i.test(x));
+  ok(`the capture ended in a terminal state through the ffmpeg fallback: ${gotFrame ? "frame captured" : "clean error shown (pre-existing wasm crash on this clip)"}; it did not hang and did not report a busy engine`, !capErr && (gotFrame ? !errToast : cleanFail), JSON.stringify({ capErr, gotFrame, alerts: fin.alerts }));
   ok("afterwards Export is enabled again with its normal label (busy state reset in finally)", !fin.disabled && /^Export/.test(fin.text), `${fin.disabled} ${fin.text}`);
+}
+// ── Fix 3 (corrective phase): Cancel works during capture; state resets; a LATER operation still works on a fresh engine ──
+// REAL UI + REAL ffmpeg.wasm. Findings that shape this block: the previous block ended with the wasm crash, which now discards the engine (not ready), so this capture starts by LOADING it: Cancel lands
+// while the engine is still starting (asynchronous load). A SUCCESSFUL ffmpeg-fallback capture cannot be shown in the real UI: in this ffmpeg.wasm build JPEG output crashes or hangs while PNG output works
+// (diagnosed in the review; it is not changed here), so a successful fallback capture is covered by the MOCKED tests (tests/video-engine-recovery.test.mjs F2), and a successful capture by the browser path above.
+{
+  await page.waitForFunction(() => !document.querySelector(".toast"), { timeout: 15000 });   // toasts live 5 s: start from a clean slate so an earlier block's alert cannot be mistaken for this block's
+  await page.evaluate(() => {
+    window.__origToBlob = HTMLCanvasElement.prototype.toBlob; HTMLCanvasElement.prototype.toBlob = function (cb) { cb(null); };
+    const rec = window.__rec2 = { states: new Set(), toasts: new Set(), cancelSeen: false, tl: [] };
+    const sample = () => { const t = Math.round(performance.now()); const key = [...document.querySelectorAll(".toast")].map((x) => x.textContent.slice(0, 40)).join("|") + "#" + (document.querySelector("[data-tool=video] [data-testid=cancel]") ? "C" : "-") + (document.querySelector("[data-tool=video] [data-testid=process]")?.textContent ?? "noExport"); if (rec.tl.at(-1)?.[1] !== key) rec.tl.push([t, key]); const b = document.querySelector("[data-tool=video] [data-testid=process]"); if (b) rec.states.add(`${b.disabled ? "disabled" : "enabled"}|${b.textContent}`); if (document.querySelector("[data-tool=video] [data-testid=cancel]")) rec.cancelSeen = true; document.querySelectorAll(".toast").forEach((t) => rec.toasts.add(`${t.getAttribute("role")}: ${t.textContent}`)); };
+    window.__mo2 = new MutationObserver(sample); window.__mo2.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true }); sample();
+  });
+  const src0 = await page.$eval("[data-tool=video] [data-testid=thumb-result] img", (i) => i.src);
+  await page.$eval("[data-tool=video] [data-testid=source-video]", (v) => { v.currentTime = 4.5; }); await sleep(500);
+  await page.$eval("[data-tool=video] [data-testid=grab]", (b) => { b.scrollIntoView({ block: "center", behavior: "instant" }); }); await sleep(200);
+  await page.click("[data-tool=video] [data-testid=grab]");
+  await page.waitForSelector("[data-tool=video] [data-testid=cancel]", { timeout: 10000 }).catch(async (e) => { console.log("DIAG no cancel button:", JSON.stringify(await page.evaluate(() => ({ rec: [...window.__rec2.states], toasts: [...window.__rec2.toasts], grab: document.querySelector("[data-tool=video] [data-testid=grab]")?.outerHTML.slice(0, 160) })))); throw e; });
+  // while the engine downloads/starts the Export button is not rendered at all (busy state); afterwards it is shown disabled as "Capturing frame…". Either way it cannot be used.
+  const exportWhileCapturing = await page.evaluate(() => { const b = document.querySelector("[data-tool=video] [data-testid=process]"); return { present: !!b, disabled: b ? b.disabled : true, text: b ? b.textContent : null }; });
+  await page.evaluate(() => { window.__rec2.tl.push([Math.round(performance.now()), "CLICK-CANCEL"]); }); // DOM click, not a coordinate click: the Cancel button's position shifts when the engine progress bar appears/disappears, and a coordinate click computed from a stale layout can miss it
+  await page.$eval("[data-tool=video] [data-testid=cancel]", (b) => b.click());
+  let cErr = null;
+  try { await page.waitForFunction(() => { const b = document.querySelector("[data-tool=video] [data-testid=process]"), g = document.querySelector("[data-tool=video] [data-testid=grab]"); return b && !b.disabled && /^Export/.test(b.textContent) && g && !g.disabled && !document.querySelector("[data-tool=video] [data-testid=cancel]"); }, { timeout: 30000 }); } catch (e) { cErr = e.message; }
+  await sleep(500);
+  const c = await page.evaluate((s0) => { window.HTMLCanvasElement.prototype.toBlob = window.__origToBlob; window.__mo2.disconnect(); window.__c2done = true; const i = document.querySelector("[data-tool=video] [data-testid=thumb-result] img"); return { toasts: [...window.__rec2.toasts], states: [...window.__rec2.states], thumbChanged: !!i && i.src !== s0, tl: window.__rec2.tl, errAlert: !!document.querySelector("[data-tool=video] .st-err[role=alert]") }; }, src0);
+  ok("Cancel is offered during frame capture, and Export cannot be used while it runs (not rendered during the engine start, or disabled as 'Capturing frame…')", exportWhileCapturing.disabled && (!exportWhileCapturing.present || /Capturing frame/.test(exportWhileCapturing.text)), JSON.stringify(exportWhileCapturing));
+  ok("Cancel during capture stops it: the informational toast 'Frame capture cancelled.' (role=status) is shown, NO error toast, the thumbnail is unchanged", !cErr && c.toasts.some((x) => /^status: .*Frame capture cancelled/.test(x)) && !c.toasts.some((x) => /^alert:/.test(x)) && !c.thumbChanged, JSON.stringify({ cErr, ...c }));
+  ok("after the cancelled capture Export and Capture are enabled again with their normal labels (busy state reset in finally)", !cErr, "");
+  // a LATER legitimate operation: the engine was torn down by the cancel, so Export starts a fresh one and succeeds
+  const procBtn = "[data-tool=video] [data-testid=process]";
+  const resBefore = await page.$eval("[data-tool=video] [data-testid=result-video]", (v) => v.currentSrc || v.src).catch(() => null);
+  await page.$eval(procBtn, (b) => b.click());
+  let xErr = null;
+  try { await page.waitForFunction((b) => { const el = document.querySelector("[data-tool=video] [data-testid=result-video]"); const btn = document.querySelector("[data-tool=video] [data-testid=process]"); const err = document.querySelector("[data-tool=video] .st-err[role=alert]"); return !!err || (el && (el.currentSrc || el.src) !== b && btn && !btn.disabled); }, { timeout: 240000 }, resBefore); } catch (e) { xErr = e.message; }
+  if (xErr) console.log("DIAG export after cancel did not finish:", JSON.stringify(await page.evaluate(() => document.querySelector("[data-tool=video]").innerText.replace(/\s+/g, " ").slice(-700))));
+  const after = await page.evaluate(() => ({ err: document.querySelector("[data-tool=video] .st-err[role=alert]")?.textContent ?? null, btn: document.querySelector("[data-tool=video] [data-testid=process]")?.textContent, hasResult: !!document.querySelector("[data-tool=video] [data-testid=result-video]") }));
+  ok("a later Export after the failed capture and the cancelled capture succeeds on a fresh engine: no error, a new result is shown, the button is back to normal", !xErr && after.err === null && after.hasResult && /^Export/.test(after.btn), JSON.stringify({ xErr, ...after }));
 }
 await page.screenshot({ path: `${OUT}/desktop-video-done.png`, fullPage: true });
 
