@@ -20,6 +20,7 @@
     "test:vc-lifecycle": "node tests/video-engine-lifecycle.test.mjs",
     "test:vc-recovery": "node tests/video-engine-recovery.test.mjs",
     "test:vc-fuzz": "node tests/video-engine-fuzz.test.mjs",
+    "test:vc-eviction": "node tests/video-engine-eviction.test.mjs",
     "test:vc-races": "node tests/video-engine-races.test.mjs",
     "test:vc-perturb": "tsx tests/containment-perturb.test.ts",
     "test:vc-crash-recovery": "node tests/video-engine-crash-recovery.test.mjs",
