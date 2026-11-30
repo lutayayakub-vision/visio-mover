@@ -32,7 +32,9 @@
     "test:vc-clearance": "tsx tests/containment-report.test.ts && node tests/video-cleanup-clearance.test.mjs",
     "test:vc-contain": "tsx tests/containment.test.ts && node tests/video-cleanup-containment.test.mjs",
     "test:vc-motion": "tsx tests/motion-cert.test.ts && node tests/video-cleanup-motion.test.mjs",
-    "test:vc-motion-sweep": "tsx tests/motion-sweep.ts measure 0/2 && tsx tests/motion-sweep.ts measure 1/2 && tsx tests/motion-sweep.ts report"
+    "test:vc-motion-sweep": "tsx tests/motion-sweep.ts measure 0/2 && tsx tests/motion-sweep.ts measure 1/2 && tsx tests/motion-sweep.ts report",
+    "test:vc-g2-engine": "node tests/video-group2-engine.test.mjs",
+    "test:vc-g2-ui": "node tests/video-group2-ui.test.mjs"
   },
   "keywords": [],
   "author": "",
