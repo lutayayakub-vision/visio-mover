@@ -208,6 +208,13 @@ export class VideoEngine {
     if (!this.ff) throw new VideoError("cancelled", "The video engine was shut down.");
     return this.ff;
   }
+  /** A low-level call whose lease was removed by dispose() while it was in flight: whatever it was doing, the host went away, so it reports "cancelled" (never "failed", never a raw termination error), and it must not
+   *  read anything a newer owner has since started (the shared log). Ordinary errors, fatal traps and the operation's OWN terminate() are NOT eviction and keep their own reporting. */
+  private refuseIfEvicted(lease: Lease) { if (this.evicted.has(lease)) throw new VideoError("cancelled", "The video engine was shut down."); }
+  private evictedOr(lease: Lease, e: unknown, otherwise?: () => unknown): unknown {
+    if (this.evicted.has(lease)) return e instanceof VideoError && e.code === "cancelled" ? e : new VideoError("cancelled", "The video engine was shut down.");
+    return otherwise ? otherwise() : e;
+  }
   /** True when this operation was cancelled by abort or removed by dispose(): it must report "cancelled", never a raw error. */
   private wasCancelled(lease: Lease, signal?: AbortSignal): boolean { return !!signal?.aborted || this.evicted.has(lease); }
   private async put(lease: Lease, file: Blob, name: string) {
@@ -260,11 +267,12 @@ export class VideoEngine {
     this.guard(lease);
     if (!this.ff) throw new VideoError("engine_load", "The video engine is not running.");
     this.log = []; this.onLogLine = onLine ?? null;
-    try { const code = await this.execOn(this.ff, args); return { code, log: this.log.join("\n") }; }
+    try { const code = await this.execOn(this.ff, args); this.refuseIfEvicted(lease); return { code, log: this.log.join("\n") }; }
+    catch (e) { throw this.evictedOr(lease, e); }
     finally { if (this.owner === lease) this.onLogLine = null; }
   }
-  async writeBytes(lease: Lease, name: string, data: Uint8Array) { this.guard(lease); const ff = this.ff; if (!ff) throw new VideoError("engine_load", "The video engine is not running."); try { await this.call(ff, () => ff.writeFile(name, data)); } catch (e) { throw explainFailure("", e); } }
-  async readBytes(lease: Lease, name: string): Promise<Uint8Array> { this.guard(lease); const ff = this.ff; if (!ff) throw new VideoError("engine_load", "The video engine is not running."); return (await this.call(ff, () => ff.readFile(name))) as Uint8Array; }
+  async writeBytes(lease: Lease, name: string, data: Uint8Array) { this.guard(lease); const ff = this.ff; if (!ff) throw new VideoError("engine_load", "The video engine is not running."); try { await this.call(ff, () => ff.writeFile(name, data)); this.refuseIfEvicted(lease); } catch (e) { throw this.evictedOr(lease, e, () => explainFailure("", e)); } }
+  async readBytes(lease: Lease, name: string): Promise<Uint8Array> { this.guard(lease); const ff = this.ff; if (!ff) throw new VideoError("engine_load", "The video engine is not running."); try { const data = (await this.call(ff, () => ff.readFile(name))) as Uint8Array; this.refuseIfEvicted(lease); return data; } catch (e) { throw this.evictedOr(lease, e); } }
   async removeFile(lease: Lease, name: string) { this.guard(lease); try { await this.ff?.deleteFile(name); } catch { /* already gone */ } }
 
   /** Stops the engine. Only the CURRENT owner (passing its lease) may do this, which is how the owner is cancelled promptly; anyone else (no lease, a foreign or a stale one) is refused and changes nothing. */
@@ -388,7 +396,8 @@ export class VideoEngine {
       const ff = this.instanceFor(release);
       const code = await this.execOn(ff, ["-hide_banner", "-ss", fmt(t), "-i", `input.${ext}`, "-frames:v", "1", "-q:v", "2", "thumb.jpg"]);
       if (code !== 0) throw explainFailure(this.log.join("\n"));
-      const data = (await this.call(ff, () => ff.readFile("thumb.jpg"))) as Uint8Array;
+      let data: Uint8Array;
+      try { data = (await this.call(ff, () => ff.readFile("thumb.jpg"))) as Uint8Array; } catch (e) { throw e instanceof VideoError ? e : explainFailure(this.log.join("\n"), e); }   // like runExport: never a raw error
       try { await ff.deleteFile("thumb.jpg"); } catch { /* ignore */ }
       return new Blob([data.slice().buffer], { type: "image/jpeg" });
     } catch (e) { if (this.wasCancelled(release, opts.signal)) throw new VideoError("cancelled", "Cancelled."); throw e; }
