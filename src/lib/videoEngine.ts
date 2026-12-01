@@ -9,6 +9,10 @@ import { FFmpeg } from "@ffmpeg/ffmpeg";
 import coreJsUrl from "@ffmpeg/core?url";
 import coreWasmUrl from "@ffmpeg/core/wasm?url";
 
+/** Shown to the person whenever the engine cannot start (download failed, worker or core script failed to load, or no answer within LOAD_TIMEOUT_MS). */
+const ENGINE_START_FAILED = "The video processing engine could not start. Please check your connection and try again.";
+/** The wasm is already downloaded (prefetch) when this clock starts, so starting the worker normally takes seconds. */
+const LOAD_TIMEOUT_MS = 30_000;
 export type VideoErrorCode = "unsupported" | "corrupt" | "too_large" | "memory" | "engine_load" | "cancelled" | "failed" | "bad_range" | "engine_busy";
 export class VideoError extends Error {
   code: VideoErrorCode;
@@ -113,7 +117,21 @@ export class VideoEngine {
   private pending: FFmpeg | null = null;   // instance being loaded (so terminate() can stop it before it is ready)
 
   /** Test seam only: lets a test supply a controllable ffmpeg and download step. The app always uses the defaults. */
-  constructor(private readonly deps: { createFF?: () => FFmpeg; prefetch?: (url: string, onProgress?: Progress) => Promise<void> } = {}) {}
+  constructor(private readonly deps: { createFF?: () => FFmpeg; prefetch?: (url: string, onProgress?: Progress) => Promise<void>; loadTimeoutMs?: number } = {}) {}
+
+  /** ff.load() with a deadline. The library gives no error when the worker SCRIPT itself fails to load (no worker onerror), so load() would never settle and the lease would be held for ever.
+   *  Exactly one outcome is honoured (`done`); the timer is cleared on every path; a late completion or late rejection of ff.load after the deadline is swallowed here (both handlers are attached, so nothing is unhandled)
+   *  and touches no engine state: the caller (which checks its generation) terminates the instance it created. */
+  private loadWithin(ff: FFmpeg, cfg: { coreURL: string; wasmURL: string }): Promise<void> {
+    const ms = this.deps.loadTimeoutMs ?? LOAD_TIMEOUT_MS;
+    return new Promise<void>((resolve, reject) => {
+      let done = false;
+      const timer = setTimeout(() => { if (done) return; done = true; reject(new VideoError("engine_load", ENGINE_START_FAILED)); }, ms);
+      ff.load(cfg).then(
+        () => { if (done) return; done = true; clearTimeout(timer); resolve(); },
+        (e) => { if (done) return; done = true; clearTimeout(timer); reject(e); });
+    });
+  }
 
   get ready() { return !!this.ff?.loaded; }
   /** True while an operation owns the engine. */
@@ -186,13 +204,13 @@ export class VideoEngine {
           const ff = this.deps.createFF ? this.deps.createFF() : new FFmpeg();
           ff.on("log", ({ message }) => { if (ff !== this.ff && ff !== this.pending) return; if (this.log.length > 400) this.log.splice(0, 200); this.log.push(message); this.onLogLine?.(message); });
           this.pending = ff;
-          await ff.load({ coreURL, wasmURL });
+          await this.loadWithin(ff, { coreURL, wasmURL });
           if (g !== this.gen) { ff.terminate(); throw new VideoError("cancelled", "The video engine was shut down while it was starting."); }
           this.pending = null; this.ff = ff;
         } catch (e) {
           if (g !== this.gen) throw new VideoError("cancelled", "The video engine was shut down while it was starting.");   // terminate() already stopped whatever was starting
           this.pending?.terminate(); this.pending = null; this.ff = null;
-          throw new VideoError("engine_load", e instanceof VideoError ? e.message : "The video engine couldn't be loaded. Check your connection and try again.");
+          throw new VideoError("engine_load", ENGINE_START_FAILED);
         }
       })();
       const tracked: Promise<void> = run.finally(() => { if (this.loading === tracked) this.loading = null; });
